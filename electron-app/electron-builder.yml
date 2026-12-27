@@ -10,7 +10,7 @@ artifactName: File.Toolbox-${version}-${arch}.${ext}
 
 publish:
   provider: github
-  owner: lxl2000927
+  owner: LuneInk
   repo: file-toolbox
   releaseType: release
 

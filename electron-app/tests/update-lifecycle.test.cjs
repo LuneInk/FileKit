@@ -21,7 +21,7 @@ function updater(options = {}) {
     protocol: { registerSchemesAsPrivileged() {} },
   };
   const source = fs.readFileSync(path.join(__dirname, '../main/index.ts'), 'utf8');
-  const code = buildSync({ stdin: { contents: source + '\nexport const fixture = { publishUpdateStatus, configureAutoUpdater, setRecovery(fn) { startEngine=fn; }, init(w,b) { mainWindow=w; bridge=b; } };', loader: 'ts', resolveDir: path.join(__dirname, '../main') },
+  const code = buildSync({ stdin: { contents: source + '\nexport const fixture = { latestReleaseVersionFromUrl, releasePageUrl, publishUpdateStatus, configureAutoUpdater, setRecovery(fn) { startEngine=fn; }, init(w,b) { mainWindow=w; bridge=b; } };', loader: 'ts', resolveDir: path.join(__dirname, '../main') },
     bundle: true, platform: 'node', format: 'cjs', write: false, external: ['electron', 'electron-updater'],
   }).outputFiles[0].text;
   const module = { exports: {} };
@@ -33,7 +33,7 @@ function updater(options = {}) {
   });
   const api = module.exports.fixture;
   api.init({ webContents, isDestroyed: () => false }, options.bridge || null);
-  return { set: api.publishUpdateStatus, events, configure: api.configureAutoUpdater, recover: api.setRecovery,
+  return { parse: api.latestReleaseVersionFromUrl, page: api.releasePageUrl, set: api.publishUpdateStatus, events, configure: api.configureAutoUpdater, recover: api.setRecovery,
     call: method => handlers.get('app:update:' + method)({ sender: webContents, senderFrame: mainFrame }) };
 }
 
@@ -129,4 +129,15 @@ test('storage errors remain visible alongside in-memory logs and clear after rec
     assert.equal(f.state.logError, '');
     assert.equal(f.state.logRaw.length, 1);
   } finally { f.dispose(); }
+});
+
+test('release checks and installer publishing use the same GitHub repository', () => {
+  const config = fs.readFileSync(path.join(__dirname, '../electron-builder.yml'), 'utf8');
+  const owner = config.match(/^  owner: (\S+)/m)[1];
+  const repo = config.match(/^  repo: (\S+)/m)[1];
+  const h = updater();
+  const tag = 'https://github.com/' + owner + '/' + repo + '/releases/tag/v2.8.0';
+  assert.equal(h.page('2.8.0'), tag);
+  assert.equal(h.parse(tag), '2.8.0');
+  assert.throws(() => h.parse(tag.replace('/' + owner + '/', '/another-owner/')));
 });

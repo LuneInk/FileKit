@@ -18,7 +18,9 @@ File Toolbox 是一个为日常文件整理、扫描件归档和 PDF 批处理�
 - **PDF 扫描拆分**：通过二维码、印章或特征图像识别标记页，适合扫描件批量分册。
 - **历史日志**：记录操作结果、错误提示和来源信息，便于复盘、导出和问题定位。
 
-[下载最新版](https://github.com/lxl2000927/file-toolbox/releases/latest) · [查看发布记录](https://github.com/lxl2000927/file-toolbox/releases) · [提交问题](https://github.com/lxl2000927/file-toolbox/issues)
+[下载最新版](https://github.com/LuneInk/file-toolbox/releases/latest) · [查看发布记录](https://github.com/LuneInk/file-toolbox/releases) · [提交问题](https://github.com/LuneInk/file-toolbox/issues)
+
+> **从 v2.7.1 升级**　仓库已迁至 LuneInk。旧版可能无法识别更新地址。下一版发布后，请从[最新正式版](https://github.com/LuneInk/file-toolbox/releases/latest)手动下载对应的安装包、便携版或 ZIP 包，退出旧版后再升级。重新安装 v2.7.1 不会修复更新检查。
 
 > v2.0.0 起，File Toolbox 已从旧版 PyQt 桌面应用迁移为 Electron 桌面应用，旧 PyQt 入口、旧窗口面板和旧发布脚本已移除。
 

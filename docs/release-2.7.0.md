@@ -23,7 +23,7 @@
 - [x] 五个草稿附件的远端长度与 SHA-256 与本地完全一致，更新日志与 CHANGELOG.md 对应章节一致（仅换行符规范化）。
 - [x] 最新正式版本及公开 `latest.yml` 均已核对。实际安装的 v2.6.0 成功检查到 v2.7.0 并下载至 100%，下载文件的 SHA-256 与发布安装包完全一致。随后再次验证安装升级及偏好保留，并卸载测试安装。
 
-GitHub Actions 安装验收未获得 runner：[运行记录](https://github.com/lxl2000927/file-toolbox/actions/runs/37326884188) 返回账户因计费问题锁定，未执行任何测试步骤。改用有前置保护与卸载清理的本机临时安装验收；工作流保留供恢复后重复使用。
+GitHub Actions 安装验收未获得 runner：[运行记录](https://github.com/LuneInk/file-toolbox/actions/runs/37326884188) 返回账户因计费问题锁定，未执行任何测试步骤。改用有前置保护与卸载清理的本机临时安装验收；工作流保留供恢复后重复使用。
 
 ## 行为边界
 
@@ -45,6 +45,6 @@ GitHub Actions 安装验收未获得 runner：[运行记录](https://github.com/
 
 ## 发布记录
 
-正式发布地址：[v2.7.0](https://github.com/lxl2000927/file-toolbox/releases/tag/v2.7.0)。发布标签指向 `6a35037aab100e74789d6fb534daa7e011ee8c39`；后续提交仅补充发布后验收文档。
+正式发布地址：[v2.7.0](https://github.com/LuneInk/file-toolbox/releases/tag/v2.7.0)。发布标签指向 `6a35037aab100e74789d6fb534daa7e011ee8c39`；后续提交仅补充发布后验收文档。
 
 冻结引擎、包运行、规模、生命周期、公开更新和附件核验记录已汇总在本地 `acceptance-samples/release-2.7.0/`。真实更新下载通过后再次核对源代码工作区，不含未提交的产品变更。

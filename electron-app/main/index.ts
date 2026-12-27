@@ -37,7 +37,7 @@ if (!gotLock) {
   });
 }
 
-const GITHUB_REPO = "LXL2000927/file-toolbox";
+const GITHUB_REPO = "LuneInk/file-toolbox";
 const GITHUB_RELEASES = `https://github.com/${GITHUB_REPO}/releases`;
 const GITHUB_LATEST_RELEASE = `${GITHUB_RELEASES}/latest`;
 const NSIS_INSTALL_MARKER = ".file-toolbox-installed";

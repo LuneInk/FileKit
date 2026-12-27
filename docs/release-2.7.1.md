@@ -47,7 +47,7 @@
 
 ## 正式发布
 
-- 2026-10-06（北京时间）正式发布 [v2.7.1](https://github.com/lxl2000927/file-toolbox/releases/tag/v2.7.1)，已设为 GitHub 最新版本，非草稿、非预发布。
+- 2026-10-06（北京时间）正式发布 [v2.7.1](https://github.com/LuneInk/file-toolbox/releases/tag/v2.7.1)，已设为 GitHub 最新版本，非草稿、非预发布。
 - 五个远端附件的上传状态、长度和 SHA-256 全部与已验收产物表一致，发布说明与 CHANGELOG.md 的 2.7.1 章节一致。
 - 通过公开 `releases/latest/download/latest.yml` 获取的更新文件与本地文件逐字节一致，版本为 2.7.1，安装包名称、长度和 SHA-512 正确。
 - 实际运行独立配置的 2.7.0 便携版，检查更新识别到 2.7.1 并返回 `available`；首次连接遇到 `ECONNRESET`，重试同一程序后通过。此项验证更新发现，未重复执行安装版的完整自动下载。

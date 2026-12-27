@@ -615,7 +615,7 @@ async function downloadUpdate() {
 }
 
 async function openUpdateRelease() {
-  const url = updateStatus.value.url || "https://github.com/LXL2000927/file-toolbox/releases";
+  const url = updateStatus.value.url || "https://github.com/LuneInk/file-toolbox/releases";
   try {
     await window.electronAPI?.openExternal(url);
   } catch (e: unknown) {
@@ -651,7 +651,7 @@ async function openProjectLink(e: Event, section: "" | "/issues" = "") {
   if (!window.electronAPI) return;
   e.preventDefault();
   try {
-    await window.electronAPI.openExternal(`https://github.com/LXL2000927/file-toolbox${section}`);
+    await window.electronAPI.openExternal(`https://github.com/LuneInk/file-toolbox${section}`);
   } catch (error) {
     toast.error(`无法打开链接：${errorMessage(error)}`);
   }
@@ -848,8 +848,8 @@ async function openDataDir() {
             <p v-else>{{ updateStatus.state === 'up-to-date' ? '已是最新版本' : '查看版本状态与更新说明' }}</p>
             <button class="btn btn-primary" @click="showSettingsTab('updates')">{{ updateHasRelease ? '查看新版本' : '前往更新' }}<span aria-hidden="true">↗</span></button>
             <div class="about-version-links">
-              <a href="https://github.com/LXL2000927/file-toolbox" target="_blank" rel="noopener noreferrer" @click="openProjectLink($event)">项目主页 ↗</a>
-              <a href="https://github.com/LXL2000927/file-toolbox/issues" target="_blank" rel="noopener noreferrer" @click="openProjectLink($event, '/issues')">反馈问题 ↗</a>
+              <a href="https://github.com/LuneInk/file-toolbox" target="_blank" rel="noopener noreferrer" @click="openProjectLink($event)">项目主页 ↗</a>
+              <a href="https://github.com/LuneInk/file-toolbox/issues" target="_blank" rel="noopener noreferrer" @click="openProjectLink($event, '/issues')">反馈问题 ↗</a>
             </div>
           </section>
         </header>
