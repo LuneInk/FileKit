@@ -1,0 +1,17 @@
+[package]
+name = "filekit-rename"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+filekit-core.workspace = true
+filekit-security.workspace = true
+chrono.workspace = true
+lopdf.workspace = true
+parking_lot.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+tempfile.workspace = true

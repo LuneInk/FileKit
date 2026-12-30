@@ -1,0 +1,64 @@
+{
+  "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
+  "productName": "FileKit",
+  "version": "3.0.0",
+  "identifier": "com.filetoolbox.app",
+  "build": {
+    "frontendDist": "../dist/renderer",
+    "devUrl": "http://localhost:5173",
+    "beforeDevCommand": "npm run dev:renderer",
+    "beforeBuildCommand": "npm run build:renderer"
+  },
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "FileKit",
+        "width": 1280,
+        "height": 820,
+        "minWidth": 1120,
+        "minHeight": 720,
+        "dragDropEnabled": true
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; connect-src ipc: http://ipc.localhost https://ipc.localhost; img-src 'self' data: blob: file-toolbox-preview: http://file-toolbox-preview.localhost https://file-toolbox-preview.localhost; style-src 'self' 'unsafe-inline'; font-src 'self' data:"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["nsis"],
+    "resources": {
+      "../../assets/native/msvcp140.dll": "msvcp140.dll",
+      "../../assets/native/msvcp140_1.dll": "msvcp140_1.dll",
+      "../../assets/native/vcruntime140.dll": "vcruntime140.dll",
+      "../../assets/native/vcruntime140_1.dll": "vcruntime140_1.dll",
+      "../../assets/native/pdfium.dll": "assets/native/pdfium.dll",
+      "../../assets/native/onnxruntime.dll": "assets/native/onnxruntime.dll",
+      "../../assets/native/LICENSE.pdfium": "assets/native/LICENSE.pdfium",
+      "../../assets/native/LICENSE.onnxruntime": "assets/native/LICENSE.onnxruntime",
+      "../../assets/native/NOTICE.pdfium.txt": "assets/native/NOTICE.pdfium.txt",
+      "../../assets/native/NOTICE.onnxruntime.txt": "assets/native/NOTICE.onnxruntime.txt",
+      "../../assets/native/NOTICE.dependencies.txt": "assets/native/NOTICE.dependencies.txt",
+      "../../assets/ocr/LICENSE.PaddleOCR": "assets/ocr/LICENSE.PaddleOCR",
+      "../../assets/ocr/LICENSE.RapidOCR": "assets/ocr/LICENSE.RapidOCR",
+      "../../assets/ocr/ch_PP-OCRv4_det_mobile.onnx": "assets/ocr/ch_PP-OCRv4_det_mobile.onnx",
+      "../../assets/ocr/ch_PP-OCRv4_rec_mobile.onnx": "assets/ocr/ch_PP-OCRv4_rec_mobile.onnx",
+      "../../assets/ocr/ppocr_keys_v1.txt": "assets/ocr/ppocr_keys_v1.txt"
+    },
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns",
+      "icons/icon.ico"
+    ],
+    "windows": {
+      "webviewInstallMode": { "type": "downloadBootstrapper" },
+      "nsis": {
+        "installMode": "perMachine",
+        "installerHooks": "../../packaging/tauri-installer.nsh"
+      }
+    }
+  }
+}

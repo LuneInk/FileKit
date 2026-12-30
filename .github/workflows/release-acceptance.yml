@@ -1,45 +1,87 @@
-name: Windows release acceptance
+name: FileKit Windows acceptance
 
 on:
   workflow_dispatch:
     inputs:
-      tag:
-        description: Candidate release tag (drafts are supported)
-        required: true
-        default: v2.7.0
       base_tag:
-        description: Previously published installer
-        required: true
-        default: v2.6.0
-      update_channel:
-        description: Also verify the public in-app update download (after publication)
-        type: boolean
-        default: false
+        description: Optional previous FileKit Tauri tag (vX.Y.Z) to upgrade
+        required: false
+      base_sha256:
+        description: SHA-256 of that installer, required with base_tag
+        required: false
 
 permissions:
   contents: read
 
 jobs:
-  install-and-upgrade:
+  verify:
     runs-on: windows-2022
-    timeout-minutes: 25
+    timeout-minutes: 80
+    defaults:
+      run:
+        shell: pwsh
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
-      - name: Install the old release and upgrade to the candidate
-        shell: pwsh
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+      - name: Prepare the locked frontend and native resources
+        working-directory: app
+        run: |
+          npm ci --no-fund --no-audit
+          if ($LASTEXITCODE) { throw 'Dependency installation failed' }
+          npm run native:prepare
+      - name: Frontend regression tests
+        working-directory: app
+        run: |
+          npm run typecheck
+          if ($LASTEXITCODE) { throw 'Type checking failed' }
+          npm run test:renderer
+          if ($LASTEXITCODE) { throw 'Vue regression failed' }
+          npm test
+      - name: Rust verification
+        run: |
+          rustup component add clippy rustfmt
+          if ($LASTEXITCODE) { throw 'Missing Rust components' }
+          cargo fmt --all -- --check
+          if ($LASTEXITCODE) { throw 'Formatting failed' }
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+          if ($LASTEXITCODE) { throw 'Clippy failed' }
+          cargo test --locked --workspace --no-fail-fast
+      - name: Build once and inspect all three distributions
+        working-directory: app
+        run: |
+          npm run tauri:package:nsis
+          if ($LASTEXITCODE) { throw 'NSIS validation failed' }
+          node ../scripts/package_native.cjs zip
+          if ($LASTEXITCODE) { throw 'ZIP validation failed' }
+          node ../scripts/package_native.cjs portable
+          if ($LASTEXITCODE) { throw 'Portable EXE validation failed' }
+      - name: Exercise interrupted tasks, legacy migration, and damaged runtime components
+        run: |
+          node scripts/test_native_recovery.cjs
+          if ($LASTEXITCODE) { throw 'Recovery failed' }
+          node scripts/test_legacy_migration.cjs
+          if ($LASTEXITCODE) { throw 'Legacy 2.7.1 migration failed' }
+          node scripts/test_native_runtime.cjs --worker-only
+      - name: Verify installation and optional upgrade on a disposable runner
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ inputs.tag }}
           BASE_TAG: ${{ inputs.base_tag }}
-          VERIFY_UPDATE_CHANNEL: ${{ inputs.update_channel }}
+          BASE_SHA256: ${{ inputs.base_sha256 }}
         run: ./scripts/accept_installer_upgrade.ps1
       - name: Retain acceptance evidence
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: windows-install-upgrade-evidence
-          path: acceptance-samples/installer-upgrade/
+          name: windows-acceptance-evidence
+          path: |
+            dist/tauri-nsis/latest-tauri.yml
+            dist/tauri-nsis/*.sha256
+            dist/*.sha256
+            dist/installer-acceptance.json
           if-no-files-found: warn

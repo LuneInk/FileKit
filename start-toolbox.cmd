@@ -1,4 +1,5 @@
 @echo off
-cd /d "%~dp0"
-node scripts\start_desktop.cjs
+setlocal
+cd /d "%~dp0app"
+call npm.cmd run tauri:dev
 if errorlevel 1 pause

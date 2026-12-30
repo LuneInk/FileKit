@@ -1,123 +1,56 @@
-# Local fallback is allowed only when no existing installation or shortcut can
-# be replaced. All application data uses a new profile and the test uninstalls.
-param([switch] $LocalIsolated, [string] $CandidateManifest)
-
+# This is a destructive installation test. Only run it on a disposable GitHub-hosted VM.
 $ErrorActionPreference = 'Stop'
-if (!$LocalIsolated -and ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_OS -ne 'Windows')) {
-    throw 'This installer acceptance script requires an isolated GitHub Windows runner.'
+if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_OS -ne 'Windows' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted') {
+    throw 'Installer acceptance requires a disposable GitHub-hosted Windows runner.'
 }
-if ($LocalIsolated) {
-    $registryRoots = @('HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall',
-        'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall',
-        'HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall')
-    foreach ($registryRoot in $registryRoots) {
-        $existing = Get-ChildItem -LiteralPath $registryRoot -ErrorAction SilentlyContinue |
-            Get-ItemProperty -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName -match 'File.?Toolbox|文件处理工具箱' }
-        if ($existing) { throw 'Refusing local acceptance: an existing installation is registered.' }
-    }
-    foreach ($folder in @('Desktop', 'CommonDesktopDirectory', 'StartMenu', 'CommonStartMenu')) {
-        $shortcutRoot = [Environment]::GetFolderPath($folder)
-        if ($shortcutRoot -and (Get-ChildItem -LiteralPath $shortcutRoot -Filter '*Toolbox*' -Recurse -ErrorAction SilentlyContinue)) {
-            throw 'Refusing local acceptance: an existing shortcut could be replaced.'
-        }
-    }
-    if (Get-Process -Name 'File Toolbox' -ErrorAction SilentlyContinue) { throw 'An application instance is running.' }
-}
-foreach ($releaseVersion in @($env:RELEASE_TAG, $env:BASE_TAG)) {
-    if ($releaseVersion -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+$') { throw 'Invalid release tag' }
-}
-$evidenceDir = Join-Path $PSScriptRoot '../acceptance-samples/installer-upgrade'
-$testRoot = if ($LocalIsolated) { Join-Path ([System.IO.Path]::GetFullPath($evidenceDir)) ([guid]::NewGuid().ToString('N')) } else { $env:RUNNER_TEMP }
-$baseDir = Join-Path $testRoot 'FileToolboxBasePackage'
-$candidateDir = Join-Path $testRoot 'FileToolboxCandidatePackage'
-$installDir = Join-Path $testRoot 'FileToolboxUpgradeTest'
-$profileDir = Join-Path $testRoot 'FileToolboxUpgradeProfile'
-New-Item -ItemType Directory -Force -Path $evidenceDir, $baseDir, $candidateDir, $profileDir | Out-Null
-$cachedReleases = if ($LocalIsolated) {
-    $metadata = & gh api "repos/$env:GITHUB_REPOSITORY/releases?per_page=100"
-    if ($LASTEXITCODE -ne 0) { throw 'Release metadata verification failed' }
-    $metadata | ConvertFrom-Json
-} else { @() }
-function Get-Installer([string] $tag, [string] $packageDirectory) {
-    $assetName = "File.Toolbox-$($tag.Substring(1))-x64-setup.exe"
-    $localAsset = Join-Path $PSScriptRoot "../electron-app/release/$assetName"
-    if ($CandidateManifest -and $tag -eq $env:RELEASE_TAG) {
-        $manifest = Get-Content -LiteralPath $CandidateManifest -Raw | ConvertFrom-Json
-        $record = @($manifest.records | Where-Object name -eq $assetName)
-        if (!$manifest.passed -or $manifest.version -ne $tag.Substring(1) -or $record.Count -ne 1) { throw 'Invalid local candidate manifest' }
-        if (!(Test-Path -LiteralPath $localAsset) -or
-            (Get-Item -LiteralPath $localAsset).Length -ne $record[0].size -or
-            (Get-FileHash -LiteralPath $localAsset -Algorithm SHA256).Hash.ToLowerInvariant() -ne $record[0].sha256) {
-            throw 'Local candidate does not match its verified manifest'
-        }
-        Copy-Item -LiteralPath $localAsset -Destination (Join-Path $packageDirectory $assetName)
-        return
-    }
-    $remoteAsset = $cachedReleases | Where-Object tag_name -eq $tag | ForEach-Object assets | Where-Object name -eq $assetName
-    if ($LocalIsolated -and $remoteAsset -and (Test-Path -LiteralPath $localAsset)) {
-        $digest = 'sha256:' + (Get-FileHash -LiteralPath $localAsset -Algorithm SHA256).Hash.ToLowerInvariant()
-        if ($digest -eq $remoteAsset.digest -and (Get-Item -LiteralPath $localAsset).Length -eq $remoteAsset.size) {
-            Copy-Item -LiteralPath $localAsset -Destination (Join-Path $packageDirectory $assetName)
-            return
-        }
-    }
-    & gh release download $tag --repo $env:GITHUB_REPOSITORY --pattern '*-setup.exe' --dir $packageDirectory
-    if ($LASTEXITCODE -ne 0) { throw "Installer download failed: $tag" }
-}
-Get-Installer $env:BASE_TAG $baseDir
-Get-Installer $env:RELEASE_TAG $candidateDir
+$root = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
+$version = (Get-Content -LiteralPath (Join-Path $root 'app/package.json') -Raw | ConvertFrom-Json).version
+if ($version -notmatch '^\d+\.\d+\.\d+$') { throw 'Invalid candidate version' }
+$dist = Join-Path $root 'dist'
+$setup = Join-Path $dist "tauri-nsis\FileKit-$version-Tauri-x64-setup.exe"
+$checksum = ((Get-Content -LiteralPath "$setup.sha256" -Raw).Trim() -split '\s+')[0]
+$location = Join-Path $env:ProgramFiles 'FileKit'
+$app = Join-Path $location 'file-toolbox-tauri.exe'
+$marker = Join-Path $location '.file-toolbox-tauri-installed'
+$uninstaller = Join-Path $location 'uninstall.exe'
+if (Test-Path -LiteralPath $location) { throw 'Existing installation detected' }
 
-function Install-Toolbox([string] $packageDirectory) {
-    $packages = @(Get-ChildItem -LiteralPath $packageDirectory -Filter '*-setup.exe')
-    if ($packages.Count -ne 1) { throw 'Expected exactly one installer' }
-    $installer = Start-Process -FilePath $packages[0].FullName -ArgumentList @('/S', '/currentuser', "/D=$installDir") -WindowStyle Hidden -Wait -PassThru
-    if ($installer.ExitCode -ne 0) { throw "Installer failed: $($installer.ExitCode)" }
-    if (!(Test-Path -LiteralPath (Join-Path $installDir '.file-toolbox-installed'))) { throw 'Installed distribution marker missing' }
-    if (!(Test-Path -LiteralPath (Join-Path $installDir 'File Toolbox.exe'))) { throw 'Installed executable missing' }
+function Invoke-InstallerCheck([string]$Path, [string]$Digest) {
+    if ($Digest -notmatch '^[a-fA-F0-9]{64}$' -or (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash -ne $Digest) {
+        throw "Installer checksum mismatch for $Path"
+    }
+    $process = Start-Process -WindowStyle Hidden -FilePath $Path -ArgumentList '/S' -PassThru -Wait
+    if ($process.ExitCode -ne 0) { throw "Installer exited with $($process.ExitCode)" }
+    foreach ($asset in @($app, $marker, $uninstaller)) {
+        if (!(Test-Path -LiteralPath $asset -PathType Leaf)) { throw "Missing installed file $asset" }
+    }
 }
 
-try {
-Install-Toolbox $baseDir
-$executable = Join-Path $installDir 'File Toolbox.exe'
-$baseVersion = $env:BASE_TAG.Substring(1)
-$candidateVersion = $env:RELEASE_TAG.Substring(1)
-$baseArguments = @('--exe', $executable, '--type', 'installer', '--version', $baseVersion,
-    '--profile', $profileDir, '--set-collapsed', '--report', (Join-Path $evidenceDir 'base.json'))
-if ([version]$baseVersion -lt [version]'2.7.0') { $baseArguments += '--legacy-navigation' }
-if ($env:VERIFY_UPDATE_CHANNEL -eq 'true') {
-    $baseArguments += @('--update-version', $candidateVersion, '--download-update')
+if ($env:BASE_TAG) {
+    if ($env:BASE_TAG -notmatch '^v(\d+\.\d+\.\d+)$') { throw 'Invalid base tag' }
+    $previous = $Matches[1]
+    if ([version]$previous -ge [version]$version) { throw 'Base version must precede candidate' }
+    if ($env:BASE_SHA256 -notmatch '^[a-fA-F0-9]{64}$') { throw 'Missing previous installer checksum' }
+    $name = "FileKit-$previous-Tauri-x64-setup.exe"
+    gh release download $env:BASE_TAG --repo $env:GITHUB_REPOSITORY --pattern $name --dir $env:RUNNER_TEMP
+    if ($LASTEXITCODE) { throw 'Could not fetch previous installer' }
+    Invoke-InstallerCheck (Join-Path $env:RUNNER_TEMP $name) $env:BASE_SHA256
 }
-& node (Join-Path $PSScriptRoot 'smoke_packaged_app.cjs') @baseArguments
-if ($LASTEXITCODE -ne 0) { throw 'Previous installed application acceptance failed' }
-
-# The same profile is used across both real installations. The smoke test also
-# verifies the real persisted navigation setting, not just this sentinel file.
-$sentinel = Join-Path $profileDir 'upgrade-retains-data.txt'
-Set-Content -LiteralPath $sentinel -Value 'retained across installer upgrade' -NoNewline
-Install-Toolbox $candidateDir
-& node (Join-Path $PSScriptRoot 'smoke_packaged_app.cjs') --exe $executable --type installer --version $candidateVersion --profile $profileDir --expect-collapsed --report (Join-Path $evidenceDir 'upgraded.json')
-if ($LASTEXITCODE -ne 0) { throw 'Upgraded installed application acceptance failed' }
-if ((Get-Content -LiteralPath $sentinel -Raw) -ne 'retained across installer upgrade') { throw 'User profile was modified by the installer' }
-@{ passed = $true; base = $baseVersion; candidate = $candidateVersion;
-    freshInstall = $true; realInstallerUpgrade = $true; retainedPreferences = $true;
-    localIsolated = [bool]$LocalIsolated; publicUpdateDownload = ($env:VERIFY_UPDATE_CHANNEL -eq 'true') } |
-    ConvertTo-Json | Set-Content -LiteralPath (Join-Path $evidenceDir 'result.json')
-} finally {
-    if ($LocalIsolated) {
-        # Only the unique test installation created above may be uninstalled.
-        $resolvedInstall = [System.IO.Path]::GetFullPath($installDir)
-        $resolvedRoot = [System.IO.Path]::GetFullPath($testRoot) + [System.IO.Path]::DirectorySeparatorChar
-        if (!$resolvedInstall.StartsWith($resolvedRoot, [StringComparison]::OrdinalIgnoreCase)) { throw 'Unsafe cleanup target' }
-        $uninstaller = Join-Path $resolvedInstall 'Uninstall File Toolbox.exe'
-        if (Test-Path -LiteralPath $uninstaller) {
-            $cleanup = Start-Process -FilePath $uninstaller -ArgumentList '/S' -WindowStyle Hidden -Wait -PassThru
-            if ($cleanup.ExitCode -ne 0) { throw "Test uninstall failed: $($cleanup.ExitCode)" }
-            for ($attempt = 0; $attempt -lt 120 -and (Test-Path -LiteralPath (Join-Path $resolvedInstall 'File Toolbox.exe')); $attempt++) {
-                Start-Sleep -Milliseconds 250
-            }
-            if (Test-Path -LiteralPath (Join-Path $resolvedInstall 'File Toolbox.exe')) { throw 'Test executable remains after uninstall' }
-            @{ uninstalled = $true; testInstall = $resolvedInstall; profile = $profileDir } |
-                ConvertTo-Json | Set-Content -LiteralPath (Join-Path $evidenceDir 'cleanup.json')
-        }
-    }
+Invoke-InstallerCheck $setup $checksum
+$installed = (Get-Item -LiteralPath $app).VersionInfo.ProductVersion
+if ($installed -notmatch ('^' + [regex]::Escape($version) + '(?:$|[+.-])')) { throw 'Installed version mismatch' }
+node (Join-Path $PSScriptRoot 'smoke_native.cjs') $app
+if ($LASTEXITCODE) { throw 'Installed worker failed' }
+$process = Start-Process -WindowStyle Hidden -FilePath $uninstaller -ArgumentList '/S' -PassThru -Wait
+if ($process.ExitCode -ne 0) { throw 'Uninstaller failed' }
+foreach ($asset in @($app, $marker)) {
+    if (Test-Path -LiteralPath $asset) { throw "Uninstaller left $asset behind" }
 }
+[PSCustomObject]@{
+    candidate = $version
+    installed = $installed
+    upgradedFrom = $env:BASE_TAG
+    sha256 = $checksum
+    workerPassed = $true
+    uninstalled = $true
+} | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $dist 'installer-acceptance.json') -Encoding utf8

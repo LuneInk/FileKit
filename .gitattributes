@@ -1,0 +1,6 @@
+assets/ocr/ppocr_keys_v1.txt -text
+assets/native/*.dll binary
+assets/ocr/*.onnx binary
+assets/ocr/LICENSE.* -text
+assets/native/LICENSE.* -text whitespace=cr-at-eol
+tests/fixtures/native/*.pdf binary

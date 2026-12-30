@@ -1,0 +1,64 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/filekit-core",
+    "crates/filekit-security",
+    "crates/filekit-storage",
+    "crates/filekit-rename",
+    "crates/filekit-ocr",
+    "crates/filekit-pdf",
+    "crates/filekit-vision",
+    "crates/filekit-updater",
+    "crates/filekit-engine",
+    "crates/filekit-portable",
+    "app/src-tauri",
+]
+
+[workspace.package]
+version = "3.0.0"
+edition = "2021"
+rust-version = "1.97"
+authors = ["LuneInk"]
+license = "MIT"
+repository = "https://github.com/LuneInk/file-toolbox"
+
+[workspace.dependencies]
+base64 = "0.22.1"
+chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
+flate2 = "1.2.0"
+futures-util = "0.3"
+hex = "0.4.3"
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "bmp", "tiff", "webp", "pnm"] }
+imageproc = { version = "0.27.0", default-features = false }
+lopdf = { version = "0.48.0", default-features = false, features = ["chrono-clock", "rayon"] }
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "ndarray", "load-dynamic", "api-20"] }
+parking_lot = "0.13.0"
+pdfium-render = { version = "0.9.8", default-features = false, features = ["pdfium_latest", "image_latest", "thread_safe"] }
+rayon = "1.12.0"
+regex = "1.13.2"
+reqwest = { version = "0.13.4", default-features = false, features = ["native-tls", "json", "stream", "system-proxy"] }
+rqrr = "0.11.0"
+rxing = { version = "0.9.4", default-features = false, features = ["encoding_rs", "decoders", "encoders", "qrcode", "multi_barcode_readers"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10.9"
+tempfile = "3"
+tokio = { version = "1", features = ["io-util", "macros", "process", "rt-multi-thread", "sync", "time"] }
+url = "2.5.8"
+uuid = { version = "1", features = ["v4"] }
+
+filekit-core = { path = "crates/filekit-core" }
+filekit-security = { path = "crates/filekit-security" }
+filekit-storage = { path = "crates/filekit-storage" }
+filekit-rename = { path = "crates/filekit-rename" }
+filekit-ocr = { path = "crates/filekit-ocr" }
+filekit-pdf = { path = "crates/filekit-pdf" }
+filekit-vision = { path = "crates/filekit-vision" }
+filekit-updater = { path = "crates/filekit-updater" }
+filekit-engine = { path = "crates/filekit-engine" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

@@ -1,0 +1,13 @@
+[package]
+name = "filekit-ocr"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+filekit-core.workspace = true
+image.workspace = true
+imageproc.workspace = true
+ort.workspace = true
+parking_lot.workspace = true
+serde.workspace = true

@@ -1,0 +1,5 @@
+# Independent QA and synthetic fixtures only. The app and its build do not use these packages.
+PyMuPDF>=1.26.5,<2.0
+numpy>=1.26.0,<3.0
+Pillow>=11.0,<13.0
+zxing-cpp>=3.0.0,<4.0

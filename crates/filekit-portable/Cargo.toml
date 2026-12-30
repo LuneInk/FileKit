@@ -1,0 +1,22 @@
+[package]
+name = "filekit-portable"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "filekit-portable"
+path = "src/main.rs"
+
+[dependencies]
+flate2.workspace = true
+hex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+
+[target.'cfg(windows)'.build-dependencies]
+tauri-winres = "0.3.7"
+
+[dev-dependencies]
+tempfile.workspace = true

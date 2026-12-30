@@ -1,0 +1,69 @@
+{
+  "name": "filekit",
+  "version": "3.0.0",
+  "description": "FileKit - 桌面文件处理工具箱",
+  "engines": {
+    "node": "^20.19.0 || >=22.12.0"
+  },
+  "scripts": {
+    "test": "node --test tests/*.test.cjs",
+    "dev:renderer": "vite --config vite.renderer.config.ts",
+    "build:renderer": "vite build --config vite.renderer.config.ts",
+    "typecheck": "vue-tsc --noEmit",
+    "test:renderer": "vitest run",
+    "tauri": "tauri",
+    "dev": "npm run tauri:dev",
+    "build": "npm run tauri:build",
+    "package": "npm run tauri:package:nsis",
+    "package:nsis": "npm run tauri:package:nsis",
+    "package:portable": "npm run tauri:package:portable",
+    "package:zip": "npm run tauri:package:zip",
+    "native:prepare": "node ../scripts/setup_native_deps.cjs",
+    "tauri:dev": "npm run native:prepare && tauri dev",
+    "tauri:build:debug": "npm run native:prepare && tauri build --debug --no-bundle",
+    "tauri:build": "npm run native:prepare && tauri build --no-bundle",
+    "tauri:engine:smoke": "node ../scripts/smoke_native.cjs",
+    "test:native:recovery": "node ../scripts/test_native_recovery.cjs",
+    "test:native:runtime": "node ../scripts/test_native_runtime.cjs",
+    "test:native:ui": "node tests/native-webview.cjs",
+    "test:native:updates": "node tests/native-updates.cjs",
+    "tauri:package:zip": "npm run tauri:build && node ../scripts/package_native.cjs zip",
+    "tauri:package:portable": "npm run tauri:build && node ../scripts/package_native.cjs portable",
+    "tauri:package:nsis": "npm run native:prepare && tauri build --bundles nsis && node ../scripts/package_native.cjs nsis",
+    "test:desktop": "npm run test:native:ui",
+    "test:native": "npm run tauri:engine:smoke && npm run test:native:recovery && npm run test:native:runtime && npm run test:native:ui",
+    "test:security": "cargo test --locked -p filekit-security"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "2.11.4",
+    "@types/node": "^22.19.20",
+    "@vitejs/plugin-vue": "^6.0.7",
+    "@vue/test-utils": "2.6.0",
+    "7z-wasm": "1.2.0",
+    "esbuild": "0.28.1",
+    "happy-dom": "21.0.4",
+    "playwright-core": "^1.66.1",
+    "typescript": "^5.7.0",
+    "vite": "^8.0.16",
+    "vitest": "4.1.12",
+    "vue-tsc": "3.4.5"
+  },
+  "dependencies": {
+    "@tauri-apps/api": "^2.13.0",
+    "marked": "^15.0.12",
+    "vue": "^3.5.48"
+  },
+  "allowScripts": {
+    "esbuild@0.28.1": true
+  },
+  "private": true,
+  "overrides": {
+    "js-beautify": {
+      "glob": "14.0.6"
+    },
+    "editorconfig": {
+      "minimatch": "11.0.31"
+    }
+  },
+  "type": "module"
+}
