@@ -102,7 +102,7 @@ async function run(exe = executable) {
           error: '',
           params: splitParams,
           input_identities: { [pdf]: pdfId },
-          output_identities: { [splitOut]: splitOutId },
+          output_identities: { [splitOutId.canonical]: splitOutId },
           output_files: [legacySplitPart1],
           checkpoint: {
             version: 1,
@@ -129,7 +129,7 @@ async function run(exe = executable) {
           error: '',
           params: scanParams,
           input_identities: { [pdf]: pdfId },
-          output_identities: { [scanOut]: scanOutId },
+          output_identities: { [scanOutId.canonical]: scanOutId },
           output_files: [legacyScanPart1],
           checkpoint: {
             version: 1,
@@ -178,6 +178,8 @@ async function run(exe = executable) {
       ...grants([pdf], splitOut),
     });
     assert.equal(splitResumed.output_files.length, 3);
+    assert.equal(fs.realpathSync.native(splitResumed.output_files[0]), fs.realpathSync.native(legacySplitPart1));
+    assert.equal(fs.readdirSync(splitOut).length, 3, 'Split retry must not duplicate an old output');
     assert.equal(fs.statSync(legacySplitPart1, { bigint: true }).mtimeNs, splitPart1StatBefore, 'Legacy split part1 should be reused untouched');
 
     // 4. Resuming legacy v1 scan_split reuses legacy scan markers + part 1 untouched and writes parts 2 & 3.
@@ -188,6 +190,8 @@ async function run(exe = executable) {
     });
     assert.deepEqual(scanResumed.marker_pages, [0, 2, 4]);
     assert.equal(scanResumed.output_files.length, 3);
+    assert.equal(fs.realpathSync.native(scanResumed.output_files[0]), fs.realpathSync.native(legacyScanPart1));
+    assert.equal(fs.readdirSync(scanOut).length, 3, 'Scan retry must not duplicate an old output');
     assert.equal(fs.statSync(legacyScanPart1, { bigint: true }).mtimeNs, scanPart1StatBefore, 'Legacy scan part1 should be reused untouched');
 
     console.log('PASS legacy 2.7.1 migration: history, presets, v1 pdf_split & scan_split checkpoint resume verified.');

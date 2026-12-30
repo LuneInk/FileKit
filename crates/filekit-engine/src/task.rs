@@ -2,9 +2,7 @@
 use super::{notify, Result, Stores};
 use filekit_core::{CancelCheck, DesktopError, TaskControl};
 use filekit_pdf::{output::Events, split, workbench, InputGuard, Job};
-use filekit_security::{
-    canonical_existing_path, capture_document, output_guard::OutputGuard, same_path,
-};
+use filekit_security::{capture_document, output_guard::OutputGuard, same_path};
 use parking_lot::Mutex;
 use serde_json::{json, Value};
 use std::{
@@ -247,6 +245,21 @@ impl Task {
     }
 }
 
+// Old checkpoints may spell an output directory using its Windows 8.3 alias.
+// Only accept the requested or authorized parent. Never read a path supplied
+// by the journal directly, or resolve a leaf symlink before receipt() checks it.
+fn receipt_path(path: &Path, requested: &Path, authorized: &str) -> Option<PathBuf> {
+    let parent = path.parent()?.to_str()?;
+    if !path.is_absolute()
+        || !(same_path(parent, authorized) || same_path(parent, requested.to_str()?))
+    {
+        return None;
+    }
+    let root = Path::new(authorized);
+    let resolved = root.join(path.file_name()?);
+    (resolved.parent() == Some(root)).then_some(resolved)
+}
+
 fn receipt(path: &Path) -> Result<Value> {
     let meta = fs::symlink_metadata(path)?;
     if !path.is_absolute() || !meta.file_type().is_file() {
@@ -297,32 +310,30 @@ impl Events for Task {
             return Ok(None);
         };
         // Release the journal lock before hashing a large file.
-        let Some(saved) = s.journal.lock().saved(&self.id, unit, kind) else {
+        let Some(mut saved) = s.journal.lock().saved(&self.id, unit, kind) else {
             return Ok(None);
         };
         self.ctl.check()?;
-        self.output.check(dir)?;
-        let path = PathBuf::from(saved["path"].as_str().unwrap_or_default());
-        let root = canonical_existing_path(dir)?;
-        if path.is_absolute()
-            && path
-                .parent()
-                .is_some_and(|parent| same_path(&parent.to_string_lossy(), &root))
-            && fs::symlink_metadata(&path).is_ok_and(|m| saved["size"] == m.len())
-            && receipt(&path).is_ok_and(|v| v == saved)
-        {
-            self.log(&format!("复用校验通过的输出 {}", path.display()));
-            return Ok(Some(path));
+        let root = self.output.resolve_authorized(dir)?;
+        let recorded = Path::new(saved["path"].as_str().unwrap_or_default());
+        if let Some(path) = receipt_path(recorded, dir, &root) {
+            saved["path"] = json!(path);
+            if fs::symlink_metadata(&path).is_ok_and(|m| saved["size"] == m.len())
+                && receipt(&path).is_ok_and(|v| v == saved)
+            {
+                self.log(&format!("复用校验通过的输出 {}", path.display()));
+                return Ok(Some(path));
+            }
         }
         self.log("原输出已变化或缺失，将重新生成这一项并保留已有文件");
         Ok(None)
     }
     fn commit(&self, unit: &str, kind: &str, path: &Path) -> Result<()> {
         if let Some(s) = &self.stores {
-            if let Some(dir) = path.parent() {
-                self.output.check(dir)?;
-            }
-            let saved = receipt(path)?;
+            let invalid = || DesktopError::new("OUTPUT_CHANGED", "输出文件路径无效");
+            let dir = path.parent().ok_or_else(invalid)?;
+            let root = self.output.resolve_authorized(dir)?;
+            let saved = receipt(&receipt_path(path, dir, &root).ok_or_else(invalid)?)?;
             s.journal.lock().commit(&self.id, unit, kind, saved)?;
         }
         Ok(())
@@ -353,6 +364,25 @@ impl Events for Task {
 mod tests {
     use super::*;
     #[test]
+    fn receipts_stay_in_the_authorized_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let alias = dir.path().join("SHORT~1");
+        let real = dir.path().join("Short name");
+        let root = real.to_str().unwrap();
+        let expected = real.join("part1.pdf");
+        assert_eq!(
+            receipt_path(&alias.join("part1.pdf"), &alias, root).as_ref(),
+            Some(&expected)
+        );
+        assert_eq!(
+            receipt_path(&expected, &alias, root).as_ref(),
+            Some(&expected)
+        );
+        assert!(receipt_path(&dir.path().join("other/part1.pdf"), &alias, root).is_none());
+        assert!(receipt_path(Path::new("part1.pdf"), &alias, root).is_none());
+    }
+
+    #[test]
     fn retry_verifies_content_even_if_size_unchanged() {
         let root = tempfile::tempdir().unwrap();
         let saved = filekit_security::capture_identity(
@@ -360,6 +390,7 @@ mod tests {
             filekit_security::PathKind::Directory,
         )
         .unwrap();
+        let canonical = PathBuf::from(&saved.canonical);
         let stores = Arc::new(Stores::new(root.path()));
         let p =
             json!({"_input_identities":{},"_output_identities":{(saved.canonical.clone()):saved}});
@@ -377,8 +408,11 @@ mod tests {
         task.commit("g", "pdf", &path).unwrap();
         assert_eq!(
             task.cached(root.path(), "g", "pdf").unwrap(),
-            Some(path.clone())
+            Some(canonical.join("res.pdf"))
         );
+        let other = root.path().join("other");
+        fs::create_dir(&other).unwrap();
+        assert!(task.cached(&other, "g", "pdf").unwrap().is_none());
         fs::write(&path, b"oops").unwrap();
         assert!(task.cached(root.path(), "g", "pdf").unwrap().is_none());
         assert_eq!(fs::read(&path).unwrap(), b"oops");

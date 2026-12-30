@@ -140,6 +140,20 @@ async function recovery(exe, dir) {
     await assert.rejects(worker.task('pdf_tools.run', { ...params, ...grants([], changedDir) }));
     assert.deepEqual(fs.readdirSync(changedDir), []);
     console.log('PASS replaced directory and missing input authorization');
+    // A Windows directory alias (including a short TEMP path) can have a
+    // different spelling from the path of the newly written file handle.
+    const actual = path.join(dir, '有空格的输出目录 Alias target');
+    const alias = path.join(dir, '目录别名');
+    fs.mkdirSync(actual);
+    fs.symlinkSync(actual, alias, process.platform === 'win32' ? 'junction' : 'dir');
+    const aliased = { ...params, options: { output_dir: alias }, ...grants([pdf], alias) };
+    await worker.task('pdf_tools.run', aliased);
+    assert.equal(fs.readdirSync(actual).filter((name) => name.endsWith('.pdf')).length, 1);
+    fs.unlinkSync(alias);
+    fs.symlinkSync(changedDir, alias, process.platform === 'win32' ? 'junction' : 'dir');
+    await assert.rejects(worker.task('pdf_tools.run', aliased), /输出目录未授权或已发生变化/);
+    assert.deepEqual(fs.readdirSync(changedDir), []);
+    console.log('PASS authorized directory alias recorded, redirected alias rejected');
   } finally {
     await worker.close();
   }

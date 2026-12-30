@@ -22,9 +22,11 @@ function identity(file) {
   };
 }
 function grants(inputs, output) {
+  // Tauri keeps the requested input spelling, but grants the resolved output directory.
+  const directory = output && identity(output);
   return {
     _input_identities: Object.fromEntries(inputs.map((f) => [f, identity(f)])),
-    _output_identities: output ? { [output]: identity(output) } : {},
+    _output_identities: directory ? { [directory.canonical]: directory } : {},
   };
 }
 

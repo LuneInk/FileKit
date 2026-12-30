@@ -53,17 +53,24 @@ impl OutputGuard {
         Ok(Self { roots, implicit })
     }
     pub fn check(&self, path: &Path) -> Result<(), DesktopError> {
+        self.resolve_authorized(path).map(drop)
+    }
+
+    /// Return exactly the resolved directory that passed the grant check. A caller
+    /// must not re-resolve a potentially different alias when saving a receipt.
+    pub fn resolve_authorized(&self, path: &Path) -> Result<String, DesktopError> {
         if !path.is_absolute() {
             return Err(denied());
         }
         let current = canonical_output_path(path.to_str().ok_or_else(denied)?)?;
         for (root, identity) in &self.roots {
             if contains_path(root, &current) {
-                return verify_identity(root, identity, PathKind::Directory);
+                verify_identity(root, identity, PathKind::Directory)?;
+                return Ok(current);
             }
         }
         if self.implicit.contains(&grant_key(&current)) {
-            return Ok(());
+            return Ok(current);
         }
         Err(denied())
     }
