@@ -351,12 +351,13 @@ async function suite(app, start) {
   fs.writeFileSync(note, '测试内容');
   await choose(page.locator('.empty-drop-trigger:visible'), note);
   await page.locator('.toast-item:visible').filter({ hasText: '已添加 1 个文件' }).first().waitFor();
-  // A notification must not intercept a right-side rule tab while it is visible.
-  const customTab = page.getByRole('tab', { name: '自定义', exact: true });
-  assert.ok(await customTab.evaluate(node => {
-    const box = node.getBoundingClientRect();
-    return node.contains(document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2));
-  }));
+  // Consecutive notices must not intercept the file or rule toolbar.
+  for (const control of [button('反选'), page.getByRole('tab', { name: '自定义', exact: true })]) {
+    assert.ok(await control.evaluate(node => {
+      const box = node.getBoundingClientRect();
+      return node.contains(document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2));
+    }));
+  }
   await page.getByPlaceholder('插入字符', { exact: true }).fill('-测试');
   await text('合同-测试.txt');
   await page.getByRole('tab', { name: '替换', exact: true }).click();
@@ -377,7 +378,11 @@ async function suite(app, start) {
   await button('确认撤销').click();
   await onDisk(() => fs.existsSync(note) && !fs.existsSync(renamed), 'restore file');
   assert.equal(fs.readFileSync(note, 'utf8'), '测试内容');
-  console.log('PASS rename rule order, preview, in-place rename, confirmation and undo');
+  await button('反选').click();
+  assert.equal(await page.locator('.rename-table tbody input:checked').count(), 0);
+  await button('反选').click();
+  await text('合同-测试.txt');
+  console.log('PASS rename rule order, preview, in-place rename, confirmation, undo and invert selection');
 
   await scanFlow(app);
   await nav('任务中心');

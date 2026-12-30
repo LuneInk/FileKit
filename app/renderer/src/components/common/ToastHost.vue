@@ -45,7 +45,10 @@ const toast = useToast();
   align-items: center;
   z-index: 3000;
   display: flex;
-  flex-direction: column;
+  width: max-content;
+  max-width: max(240px, calc(100vw - 480px));
+  flex-flow: row wrap;
+  justify-content: center;
   gap: 8px;
   pointer-events: none;
 }
