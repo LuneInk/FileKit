@@ -351,7 +351,11 @@ async function suite(app, start) {
   fs.writeFileSync(note, '测试内容');
   await choose(page.locator('.empty-drop-trigger:visible'), note);
   await page.locator('.toast-item:visible').filter({ hasText: '已添加 1 个文件' }).first().waitFor();
-  // Consecutive notices must not intercept the file or rule toolbar.
+  // Notifications stay at the top right and clear the file and rule toolbars.
+  await page.waitForFunction(() => {
+    const host = document.querySelector('.toast-host')?.getBoundingClientRect();
+    return host && host.width > 0 && host.top <= 12 && host.right === innerWidth - 16;
+  });
   for (const control of [button('反选'), page.getByRole('tab', { name: '自定义', exact: true })]) {
     assert.ok(await control.evaluate(node => {
       const box = node.getBoundingClientRect();

@@ -38,20 +38,19 @@ const toast = useToast();
 <style scoped>
 .toast-host {
   position: fixed;
-  /* Keep the right-hand tabs, reorder controls and primary actions reachable. */
-  top: 12px;
-  left: 50%;
-  transform: translateX(-50%);
-  align-items: center;
+  top: 8px;
+  right: 16px;
   z-index: 3000;
   display: flex;
-  width: max-content;
-  max-width: max(240px, calc(100vw - 480px));
-  flex-flow: row wrap;
-  justify-content: center;
-  gap: 8px;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 4px;
   pointer-events: none;
 }
+/* Leave the header actions accessible without moving the buttons themselves. */
+body:has(.workbench-heading .heading-actions) .toast-host { right: 238px; }
+body:has(.settings-heading .settings-tabs) .toast-host { right: 284px; }
+body:has(.task-heading) .toast-host { right: 128px; }
 .toast-item {
   position: relative;
   display: flex;
@@ -68,6 +67,13 @@ const toast = useToast();
   border: 1px solid var(--glass-float-border);
   box-shadow: var(--glass-float-shadow);
   overflow: hidden;
+}
+/* Two short notices fit above the file and rule toolbars. */
+.toast-host:has(.toast-item + .toast-item) .toast-item {
+  padding: 2px 10px;
+}
+.toast-host:has(.toast-item + .toast-item) .toast-close {
+  padding: 3px;
 }
 .toast-item::after {
   content: "";
@@ -108,8 +114,8 @@ const toast = useToast();
 
 .toast-enter-active { transition: opacity 150ms ease, transform 180ms var(--motion-out); }
 .toast-leave-active { transition: opacity 120ms ease, transform 120ms ease-in; }
-.toast-enter-from { opacity: 0; transform: translateY(-8px); }
-.toast-leave-to { opacity: 0; transform: translateY(-6px); }
+.toast-enter-from { opacity: 0; transform: translateX(10px); }
+.toast-leave-to { opacity: 0; transform: translateX(8px); }
 .toast-move { transition: transform 160ms var(--motion-out); }
 </style>
 
