@@ -44,7 +44,13 @@ function jumpOriginal() {
 </template>
 <style scoped>
 .source-navigator { margin: 10px 14px; border: 1px solid var(--color-border); border-radius: var(--radius); padding: 8px 12px; font-size: 12px; background: var(--color-surface-subtle); }
-summary { cursor: pointer; font-weight: 600; color: var(--color-gray-800); } summary span { font-weight: 400; font-size: 11px; color: var(--color-text-secondary); margin-left: 9px; }
+summary { list-style: none; display: flex; align-items: center; gap: 8px; cursor: pointer; font-weight: 600; color: var(--color-gray-800); user-select: none; }
+summary::-webkit-details-marker { display: none; }
+summary::before { content: ""; width: 6px; height: 6px; flex-shrink: 0; border-right: 1.6px solid var(--color-gray-500); border-bottom: 1.6px solid var(--color-gray-500); transform: translateX(-1px) rotate(-45deg); transition: transform var(--transition-fast), border-color var(--transition-fast); }
+.source-navigator[open] > summary::before { transform: translateY(-1px) rotate(45deg); }
+summary:hover { color: var(--color-primary-dark); }
+summary:hover::before { border-color: var(--color-primary); }
+summary span { font-weight: 400; font-size: 11px; color: var(--color-text-secondary); margin-left: auto; }
 .source-controls,.source-pagination,.source-jumps,.source-row { display: flex; align-items: center; gap: 8px; }
 .source-controls,.source-jumps { flex-wrap: wrap; margin-top: 9px; }.source-controls>.input { flex: 1; min-width: 150px; }.source-controls label { white-space: nowrap; }
 .source-list { max-height: 210px; overflow: auto; margin-top: 8px; }.source-list h4 { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11px; margin: 8px 0 4px; color: var(--color-text-secondary); }

@@ -32,8 +32,13 @@ function move() {
 </template>
 <style scoped>
 .bulk-tools { padding: 8px 14px; border-bottom: 1px solid var(--color-border); font-size: 12px; }
-summary { cursor: pointer; font-weight: 600; color: var(--color-gray-800); }
-summary span { margin-left: 10px; font-weight: 400; font-size: 11px; color: var(--color-text-secondary); }
+summary { list-style: none; display: flex; align-items: center; gap: 8px; cursor: pointer; font-weight: 600; color: var(--color-gray-800); user-select: none; }
+summary::-webkit-details-marker { display: none; }
+summary::before { content: ""; width: 6px; height: 6px; flex-shrink: 0; border-right: 1.6px solid var(--color-gray-500); border-bottom: 1.6px solid var(--color-gray-500); transform: translateX(-1px) rotate(-45deg); transition: transform var(--transition-fast), border-color var(--transition-fast); }
+.bulk-tools[open] > summary::before { transform: translateY(-1px) rotate(45deg); }
+summary:hover { color: var(--color-primary-dark); }
+summary:hover::before { border-color: var(--color-primary); }
+summary span { margin-left: auto; font-weight: 400; font-size: 11px; color: var(--color-text-secondary); }
 .bulk-body { display: grid; gap: 8px; padding-top: 10px; }
 .bulk-row { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
 .bulk-row>span { font-size: 11px; color: var(--color-text-secondary); }

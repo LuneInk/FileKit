@@ -270,7 +270,7 @@ const taskBadgeKind = computed<"active" | "retry" | "">(() =>
   height: 8px;
   border-radius: 50%;
   background: var(--color-primary);
-  box-shadow: 0 0 0 2px var(--color-surface);
+  box-shadow: 0 0 0 2px var(--chrome-bg);
 }
 .nav-badge {
   position: absolute;

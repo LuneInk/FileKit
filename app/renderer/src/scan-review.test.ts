@@ -1,11 +1,24 @@
 import { describe, expect, it } from "vitest";
 import {
   markerBox, markerMode, markerPolicies, mergedBoundaries, mergeReview, regroupReview,
-  restoreBoundary, restoreReview, segmentWarning, toggleReviewMarker,
+  restoreBoundary, restoreReview, reviewLengthHints, segmentWarning, toggleReviewMarker,
 } from "./scan-review";
 import { reviewSegments } from "./pdf-workbench";
 
 describe("review edits", () => {
+  it("flags exceptional lengths without inferring boundaries or overriding explicit limits", () => {
+    const groups = [...Array.from({ length: 50 }, () => [1, 2, 3, 4]), [1], Array(9).fill(0)];
+    const before = JSON.stringify(groups);
+    const hints = reviewLengthHints(groups, {});
+    expect(hints?.typical).toBe("4");
+    expect(segmentWarning(1, hints!)?.label).toBe("过短");
+    expect(segmentWarning(9, hints!)?.label).toBe("过长");
+    expect(segmentWarning(5, hints!)).toBeNull();
+    expect(reviewLengthHints(groups, { max_segment_pages: 15 })).toBeNull();
+    expect(reviewLengthHints(groups.slice(0, 18), {})).toBeNull();
+    expect(reviewLengthHints(groups.slice(0, 50), {})).toBeNull();
+    expect(JSON.stringify(groups)).toBe(before);
+  });
   it("retains manual markers and merged cuts even if changing the marker policy hides them", () => {
     expect(markerMode({})).toBe("first");
     expect(markerMode({ marker_as_first_page: true, exclude_marker_page: true })).toBe("exclude");

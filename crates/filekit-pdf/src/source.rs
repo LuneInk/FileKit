@@ -3,7 +3,9 @@ use filekit_core::{
     assets::asset,
     budget::{check_memory, MIB},
 };
-use filekit_security::{MAX_INPUT_PDF_FILE_SIZE, MAX_REFERENCE_IMAGE_FILE_SIZE};
+use filekit_security::{
+    MAX_INPUT_PDF_FILE_SIZE, MAX_REFERENCE_IMAGE_FILE_SIZE, MAX_SCAN_PDF_FILE_SIZE,
+};
 use image::RgbImage;
 use pdfium_render::prelude::*;
 use serde_json::{json, Value};
@@ -50,19 +52,63 @@ pub fn read_snapshot(
     guard: &InputGuard,
     ctl: &dyn CancelCheck,
 ) -> Result<(Vec<u8>, String)> {
-    ctl.check()?;
+    snapshot_with_limit(path, expected, guard, ctl, MAX_INPUT_PDF_FILE_SIZE)
+}
+
+/// Verify a selected reference before reusing a reviewed plan. The size
+/// ceiling must match acquisition and verification of a scan source.
+pub fn verify_reference(
+    path: &str,
+    expected: &str,
+    guard: &InputGuard,
+    ctl: &dyn CancelCheck,
+) -> Result<()> {
+    let mut hash = Sha256::new();
     let limit = if is_pdf(path) {
-        MAX_INPUT_PDF_FILE_SIZE
+        MAX_SCAN_PDF_FILE_SIZE
     } else {
         MAX_REFERENCE_IMAGE_FILE_SIZE
     };
-    let data = guard.read_input_bytes(path, limit)?;
-    let signature = hex::encode(Sha256::digest(&data));
+    ctl.check()?;
+    guard.visit_input_chunks(path, limit, |chunk| {
+        ctl.check()?;
+        hash.update(chunk);
+        Ok(())
+    })?;
+    check_signature(hash, Some(expected))?;
+    ctl.check()
+}
+
+fn snapshot_with_limit(
+    path: &str,
+    expected: Option<&str>,
+    guard: &InputGuard,
+    ctl: &dyn CancelCheck,
+    pdf_limit: u64,
+) -> Result<(Vec<u8>, String)> {
+    ctl.check()?;
+    let limit = if is_pdf(path) {
+        pdf_limit
+    } else {
+        MAX_REFERENCE_IMAGE_FILE_SIZE
+    };
+    let mut hash = Sha256::new();
+    let data = guard.read_input_chunks(path, limit, |chunk| {
+        ctl.check()?;
+        hash.update(chunk);
+        Ok(())
+    })?;
+    let signature = check_signature(hash, expected)?;
+    ctl.check()?;
+    Ok((data, signature))
+}
+
+fn check_signature(hash: Sha256, expected: Option<&str>) -> Result<String> {
+    let signature = hex::encode(hash.finalize());
     if expected.is_some_and(|s| s != signature) {
         return Err(error("输入文件已发生变化，请重新载入后复核"));
     }
-    ctl.check()?;
-    Ok((data, signature))
+    Ok(signature)
 }
 
 fn is_pdf(path: &str) -> bool {
@@ -78,8 +124,27 @@ impl Source {
         guard: &InputGuard,
         ctl: &dyn CancelCheck,
     ) -> Result<Self> {
+        Self::open_with_limit(path, expected, guard, ctl, MAX_INPUT_PDF_FILE_SIZE)
+    }
+
+    pub fn open_scan(
+        path: &str,
+        expected: Option<&str>,
+        guard: &InputGuard,
+        ctl: &dyn CancelCheck,
+    ) -> Result<Self> {
+        Self::open_with_limit(path, expected, guard, ctl, MAX_SCAN_PDF_FILE_SIZE)
+    }
+
+    fn open_with_limit(
+        path: &str,
+        expected: Option<&str>,
+        guard: &InputGuard,
+        ctl: &dyn CancelCheck,
+        pdf_limit: u64,
+    ) -> Result<Self> {
         let image = !is_pdf(path);
-        let (data, signature) = read_snapshot(path, expected, guard, ctl)?;
+        let (data, signature) = snapshot_with_limit(path, expected, guard, ctl, pdf_limit)?;
         let size = data.len() as u64;
         let data = if image {
             images::make_pdf(&data, ctl)?
@@ -108,6 +173,9 @@ impl Source {
     }
 
     pub fn structure(&self) -> Result<lopdf::Document> {
+        if self.size > MAX_INPUT_PDF_FILE_SIZE {
+            check_memory(self.size + 128 * MIB, None)?;
+        }
         let mut doc = lopdf::Document::load_mem(&self.data).map_err(error)?;
         if doc.is_encrypted() && doc.decrypt("").is_err() {
             return Err(error("PDF 已加密，请先解密"));
@@ -151,7 +219,7 @@ pub fn rotation(page: &PdfPage<'_>) -> i64 {
         .rem_euclid(360)
 }
 
-pub fn render(page: &PdfPage<'_>, dpi: usize, max_edge: Option<u32>) -> Result<RgbImage> {
+pub fn render_size(page: &PdfPage<'_>, dpi: usize, max_edge: Option<u32>) -> Result<(i32, i32)> {
     let (w, h) = dimensions(page)?;
     let mut scale = (dpi as f32 / 72.).min((MAX_PIXELS as f32 / (w * h)).sqrt());
     scale = scale.min((max_edge.unwrap_or(32_768) as f32) / w.max(h));
@@ -162,6 +230,41 @@ pub fn render(page: &PdfPage<'_>, dpi: usize, max_edge: Option<u32>) -> Result<R
     if x as u64 * y as u64 > MAX_PIXELS {
         return Err(error("页面渲染尺寸过大"));
     }
+    Ok((x, y))
+}
+
+/// Scans consume RGB pixels, never a PNG or alpha channel. Let PDFium write
+/// directly into the worker-owned allocation. PDFium aligns rows to 4 bytes,
+/// so only unaligned widths require in-place compaction before handoff.
+pub fn render_scan(page: &PdfPage<'_>, dpi: usize) -> Result<RgbImage> {
+    let (width, height) = render_size(page, dpi, None)?;
+    check_memory(width as u64 * height as u64 * 16 + 16 * MIB, None)?;
+    let format = PdfBitmapFormat::BGR;
+    let size = PdfBitmap::bytes_required_for_size_and_format(width, height, format);
+    let mut bytes = vec![0; size];
+    {
+        let mut bitmap = PdfBitmap::from_bytes(width, height, format, &mut bytes).map_err(error)?;
+        let config = PdfRenderConfig::new()
+            .set_fixed_size(width, height)
+            .set_format(format)
+            .set_reverse_byte_order(true)
+            .limit_render_image_cache_size(true);
+        page.render_into_bitmap_with_config(&mut bitmap, &config)
+            .map_err(error)?;
+    }
+    let stride = size / height as usize;
+    let row = width as usize * 3;
+    if stride != row {
+        for y in 1..height as usize {
+            bytes.copy_within(y * stride..y * stride + row, y * row);
+        }
+        bytes.truncate(row * height as usize);
+    }
+    RgbImage::from_raw(width as u32, height as u32, bytes).ok_or_else(|| error("扫描图像尺寸无效"))
+}
+
+pub fn render(page: &PdfPage<'_>, dpi: usize, max_edge: Option<u32>) -> Result<RgbImage> {
+    let (x, y) = render_size(page, dpi, max_edge)?;
     check_memory(x as u64 * y as u64 * 16 + 16 * MIB, None)?;
     let bitmap = page
         .render_with_config(
@@ -205,5 +308,14 @@ mod tests {
         let img = render(&p, 72, None).unwrap();
         assert_eq!(img.dimensions(), (240, 125));
         assert_eq!(img.get_pixel(24, 24).0, [32, 128, 210]);
+        for dpi in [72, 91, 101, 110, 220] {
+            let scan = render_scan(&p, dpi).unwrap();
+            let baseline = render(&p, dpi, None).unwrap();
+            assert_eq!(scan.dimensions(), baseline.dimensions());
+            assert!(
+                scan.as_raw() == baseline.as_raw(),
+                "RGB or stride mismatch at {dpi} DPI"
+            );
+        }
     }
 }

@@ -79,14 +79,16 @@ function resetPreview() {
 function resetResults() {
   resetPreview();
   summary.value = null;
+  lastOutputFiles.value = [];
   lastTaskCancelled.value = false;
   error.value = "";
 }
 
 function schedulePreview() {
   // IME 组字期不触发预览，避免反复 IPC
-  if (composing.value || locked.value || pendingPaths.value.size) return;
   cancelPreviewTimer();
+  if (composing.value || locked.value || pendingPaths.value.size || !validCount.value) return;
+  if (config.value.mode === "by_page_range" && !config.value.page_ranges?.trim()) return;
   previewTimer.value = window.setTimeout(() => {
     previewTimer.value = null;
     refreshPreview();
@@ -119,9 +121,12 @@ function collectOutputFiles(result: unknown): string[] {
 }
 
 const lastTaskCancelled = ref(false);
+const lastOutputFiles = ref<string[]>([]);
+const revealingOutput = ref(false);
 const { state: taskState, busy: taskBusy, cancellable: taskCancellable, start: startTask, markSubmitted, markQueued, cancel: cancelTask, reset: resetTask } = useEngineTask({
   onComplete: (payload) => {
     const outputFiles = collectOutputFiles(payload.result);
+    lastOutputFiles.value = outputFiles;
     lastTaskCancelled.value = Boolean(payload.cancelled);
     if (payload.cancelled) {
       summary.value = payload.result && typeof payload.result === "object" && "total" in payload.result
@@ -262,6 +267,7 @@ watch(
       output_dir: outputDir.value,
       file_prefix: filePrefix.value,
     };
+    if (files.value.some((f) => f.valid)) schedulePreview();
   },
 );
 
@@ -326,6 +332,8 @@ async function appendFiles(paths: string[]) {
   validationTail = current.catch(() => {});
   try { await current; }
   finally { for (const path of newPaths) reserved.delete(pathKey(path)); }
+  // Preview only after the last pending batch releases its reservations.
+  if (reserved === pendingPaths.value && !reserved.size && validCount.value) schedulePreview();
 }
 
 function clearFiles() {
@@ -344,6 +352,21 @@ function removeFile(idx: number) {
   files.value = files.value.filter((_, i) => i !== idx);
   if (activeIndex.value >= files.value.length)
     activeIndex.value = Math.max(0, files.value.length - 1);
+  if (files.value.some((f) => f.valid)) schedulePreview();
+}
+
+async function openOutputFolder() {
+  const first = lastOutputFiles.value[0];
+  if (!first || revealingOutput.value) return;
+  revealingOutput.value = true;
+  try {
+    if (!window.desktopAPI?.revealDocument) throw new Error("请在桌面程序中打开文件夹");
+    await window.desktopAPI.revealDocument(first);
+  } catch (caught) {
+    toast.error(formatEngineError(caught));
+  } finally {
+    revealingOutput.value = false;
+  }
 }
 
 async function pickOutputDir() {
@@ -460,17 +483,17 @@ async function executeSplit() {
       <!-- 左：文件选择 -->
       <fieldset class="files-section glass-card section-card" :disabled="locked">
         <div class="toolbar section-toolbar">
-          <button class="btn btn-primary btn-pill" @click="pickFiles">添加 PDF 文件</button>
-          <button class="btn btn-secondary btn-pill" :disabled="!files.length && !pendingPaths.size" @click="clearFiles">
+          <button class="btn btn-primary" @click="pickFiles">添加 PDF 文件</button>
+          <button class="btn btn-secondary" :disabled="!files.length && !pendingPaths.size" @click="clearFiles">
             清空列表
           </button>
         </div>
         <div class="files-area drop-area">
-          <div v-if="files.length === 0" class="empty-state">
+          <button v-if="files.length === 0" type="button" class="empty-state empty-drop-trigger" :disabled="locked" @click="pickFiles">
             <div class="empty-icon"><AppIcon name="pdf" :size="28" /></div>
             <div class="empty-title">还没有添加 PDF</div>
-            <div class="empty-hint">支持拖拽添加，或点击左上角「添加 PDF 文件」选择文件。</div>
-          </div>
+            <div class="empty-hint">点击此处或拖入 PDF 文件开始拆分</div>
+          </button>
           <div v-else class="file-list">
             <div
               v-for="(f, idx) in files"
@@ -487,7 +510,9 @@ async function executeSplit() {
                   <span v-else class="tag tag-danger">{{ f.message }}</span>
                 </div>
               </div>
-              <button class="btn btn-icon btn-icon-danger" title="移除" aria-label="从列表移除 PDF" @click.stop="removeFile(idx)">✕</button>
+              <button class="btn btn-icon btn-icon-danger" title="移除" aria-label="从列表移除 PDF" @click.stop="removeFile(idx)">
+                <AppIcon name="close" :size="13" />
+              </button>
             </div>
           </div>
         </div>
@@ -501,7 +526,7 @@ async function executeSplit() {
           <div class="split-mode-body" :id="`pdf-mode-${config.mode}-panel`" role="tabpanel" :aria-labelledby="`pdf-mode-${config.mode}-tab`">
           <Transition name="tab-fade" mode="out-in">
           <div v-if="config.mode === 'by_page_count'" key="by_page_count" class="form-row-layout mt-3">
-            <label for="pdf-page-count" class="label-inline">每份页数：</label>
+            <label for="pdf-page-count" class="label-inline">每份页数</label>
             <input id="pdf-page-count"
               class="input"
               type="number"
@@ -513,7 +538,7 @@ async function executeSplit() {
             />
           </div>
           <div v-else-if="config.mode === 'by_page_range'" key="by_page_range" class="form-row-layout mt-3">
-            <label for="pdf-page-range" class="label-inline">页码范围：</label>
+            <label for="pdf-page-range" class="label-inline">页码范围</label>
             <input id="pdf-page-range"
               class="input"
               placeholder="如：1-3, 5, 10-12"
@@ -524,7 +549,7 @@ async function executeSplit() {
             />
           </div>
           <div v-else-if="config.mode === 'by_file_size'" key="by_file_size" class="form-row-layout mt-3">
-            <label for="pdf-file-size" class="label-inline">最大文件大小：</label>
+            <label for="pdf-file-size" class="label-inline">目标大小</label>
             <div class="size-field">
               <input id="pdf-file-size"
                 class="input"
@@ -546,7 +571,7 @@ async function executeSplit() {
             </div>
           </div>
           <div v-else-if="config.mode === 'by_bookmark'" key="by_bookmark" class="form-row-layout mt-3">
-            <label for="pdf-bookmark-level" class="label-inline">书签级别：</label>
+            <label for="pdf-bookmark-level" class="label-inline">书签级别</label>
             <input id="pdf-bookmark-level"
               class="input"
               type="number"
@@ -566,8 +591,8 @@ async function executeSplit() {
           <div class="row">
             <label for="split-output" class="output-label">保存到</label>
             <input id="split-output" class="input flex-1" :value="outputDir" placeholder="输出目录（留空则与 PDF 同目录）" readonly :title="outputDir" />
-            <button class="btn btn-outline btn-sm" @click="pickOutputDir">选择输出目录</button>
-            <button v-if="outputDir" class="btn btn-secondary btn-sm" aria-label="清除输出目录" @click="outputDir = ''">清除</button>
+            <button class="btn btn-outline" @click="pickOutputDir">选择输出目录</button>
+            <button v-if="outputDir" class="btn btn-secondary" aria-label="清除输出目录" @click="outputDir = ''">清除</button>
           </div>
           <div class="row mt-3">
             <label for="split-prefix" class="output-label">命名前缀</label>
@@ -581,9 +606,11 @@ async function executeSplit() {
 
         <!-- 操作 -->
         <fieldset class="group group-actions glass-card section-card">
-          <div class="row">
+          <div class="row preview-toolbar">
+            <span class="preview-status" role="status" :class="previewStatusClass">{{ previewStatusText }}</span>
+            <span class="flex-1" />
             <button
-              class="btn btn-outline btn-block"
+              class="btn btn-outline btn-sm"
               :disabled="!canPreview"
               :aria-busy="previewing"
               @click="refreshPreview"
@@ -592,17 +619,10 @@ async function executeSplit() {
               {{ previewing ? "预览中…" : "预览拆分结果" }}
             </button>
             <button
-              class="btn btn-outline"
+              class="btn btn-outline btn-sm"
               :disabled="!previewLines.length || previewStale || previewing || taskBusy"
               @click="copyPreview"
             >复制预览</button>
-          </div>
-
-          <div class="preview-status mt-3" :class="previewStatusClass">
-            {{ previewStatusText }}
-          </div>
-          <div v-if="previewStale" class="preview-stale-line">
-            当前预览基于旧设置，请重新生成后再复制或核对输出文件名。
           </div>
 
           <div v-if="taskBusy" class="progress mt-3" :class="{ indeterminate: !taskState.total }">
@@ -615,10 +635,22 @@ async function executeSplit() {
           <div v-if="error" class="error-line">{{ error }}</div>
           <div
             v-else-if="summary"
-            class="summary-line"
+            class="summary-bar"
             :class="summary.failed === 0 && !isCancelledSummary ? 'ok' : 'warn'"
           >
-            {{ isCancelledSummary ? '已取消' : '完成' }} · 成功 {{ summary.successful }} / {{ summary.total }}，失败 {{ summary.failed }}
+            <span class="summary-text">
+              {{ isCancelledSummary ? '已取消' : '完成' }} · 成功 {{ summary.successful }} / {{ summary.total }}，失败 {{ summary.failed }}
+              <template v-if="lastOutputFiles.length">（共 {{ lastOutputFiles.length }} 份）</template>
+            </span>
+            <button
+              v-if="lastOutputFiles.length"
+              type="button"
+              class="btn btn-outline btn-sm"
+              :disabled="revealingOutput"
+              @click="openOutputFolder"
+            >
+              打开输出文件夹
+            </button>
           </div>
 
           <div class="preview-box mt-3" :class="{ empty: !previewLines.length, stale: previewStale }">
@@ -682,6 +714,18 @@ async function executeSplit() {
 .empty-state {
   flex: 1;
   color: var(--color-gray-500);
+}
+.empty-drop-trigger {
+  width: 100%;
+  border: 1px dashed var(--color-border-strong);
+  border-radius: var(--radius);
+  background: var(--color-surface-subtle);
+  cursor: pointer;
+  transition: background-color var(--transition-fast), border-color var(--transition-fast);
+}
+.empty-drop-trigger:hover:not(:disabled) {
+  background: var(--color-primary-bg);
+  border-color: var(--color-primary);
 }
 .empty-title { font-size: var(--font-md); font-weight: 600; color: var(--color-gray-700); }
 .segment-btn {
@@ -809,33 +853,56 @@ async function executeSplit() {
 @keyframes pdfspin {
   to { transform: rotate(360deg); }
 }
+.preview-toolbar {
+  gap: 8px;
+}
 .preview-status {
   display: inline-flex;
   align-items: center;
-  align-self: flex-start;
   min-height: 24px;
-  padding: 2px 8px;
+  padding: 2px 9px;
   border-radius: 999px;
-  font-size: var(--font-sm);
-  color: var(--color-gray-500);
-  background: var(--color-gray-100);
+  font-size: var(--font-xs);
+  font-weight: 500;
+  color: var(--color-text-secondary);
+  background: var(--color-surface-2);
 }
 .preview-status.ready {
-  color: var(--color-success);
-  background: var(--color-success-bg);
+  color: var(--color-success-text);
+  background: var(--color-success-surface);
 }
 .preview-status.running {
-  color: var(--color-primary-dark);
-  background: var(--color-primary-bg);
+  color: var(--color-info-text);
+  background: var(--color-info-surface);
 }
 .preview-status.stale {
-  color: var(--color-warning);
-  background: var(--color-warning-bg);
+  color: var(--color-warning-text);
+  background: var(--color-warning-surface);
 }
-.preview-stale-line {
-  margin-top: 6px;
+.summary-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-top: 8px;
+  padding: 8px 10px;
+  border-radius: var(--radius);
   font-size: var(--font-sm);
-  color: var(--color-warning);
+  border: 1px solid var(--color-border);
+}
+.summary-bar.ok {
+  color: var(--color-success-text);
+  background: var(--color-success-surface);
+  border-color: var(--color-success-border);
+}
+.summary-bar.warn {
+  color: var(--color-warning-text);
+  background: var(--color-warning-surface);
+  border-color: var(--color-warning-border);
+}
+.summary-text {
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 .preview-text {
   font-family: ui-monospace, SFMono-Regular, "JetBrains Mono", Consolas, monospace;

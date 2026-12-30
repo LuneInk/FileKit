@@ -16,6 +16,14 @@ use url::Url;
 pub const MAX_AUTHORIZED_PATHS: usize = 12_000;
 pub const MAX_REFERENCE_IMAGE_FILE_SIZE: u64 = 15 * 1024 * 1024;
 pub const MAX_INPUT_PDF_FILE_SIZE: u64 = 200 * 1024 * 1024;
+// A single scan may contain thousands of JPEG pages. Do not grant this
+// allowance to arbitrary batches, rename rules or multi-document operations.
+pub const MAX_SCAN_PDF_FILE_SIZE: u64 = 1024 * 1024 * 1024;
+pub fn is_scan_source(action: &str, count: usize) -> bool {
+    // The scan panel uses pdf_split.validate with scan_source=true. The
+    // workbench imports via inspect and must enforce its export limit there.
+    count == 1 && matches!(action, "thumbnails" | "segments")
+}
 pub const MAX_GENERIC_INPUT_FILE_SIZE: u64 = 500 * 1024 * 1024;
 pub const MAX_SAVE_FILE_CONTENT_SIZE: usize = 20 * 1024 * 1024;
 
@@ -1117,6 +1125,25 @@ impl PathAuthorizer {
 
         let mut input_identities = serde_json::Map::new();
         let mut seen_inputs = HashSet::new();
+        let scan_input = method.starts_with("scan_split.")
+            || (method == "pdf_split.validate"
+                && checked.get("scan_source").and_then(|v| v.as_bool()) == Some(true))
+            || (method == "pdf_tools.run"
+                && is_scan_source(
+                    checked
+                        .get("action")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default(),
+                    checked
+                        .get("files")
+                        .and_then(|v| v.as_array())
+                        .map_or(0, Vec::len),
+                ));
+        let pdf_limit = if scan_input {
+            MAX_SCAN_PDF_FILE_SIZE
+        } else {
+            MAX_INPUT_PDF_FILE_SIZE
+        };
         for (path_value, kind) in inputs {
             if !seen_inputs.insert(path_value.clone()) {
                 continue;
@@ -1141,11 +1168,11 @@ impl PathAuthorizer {
                     .any(|allowed| *allowed == ext);
             let (allowed_exts, max_size): (&[&str], u64) = match kind {
                 InputKind::GenericFile => (&[], MAX_GENERIC_INPUT_FILE_SIZE),
-                InputKind::Pdf => (&["pdf"], MAX_INPUT_PDF_FILE_SIZE),
+                InputKind::Pdf => (&["pdf"], pdf_limit),
                 InputKind::Reference if is_image => {
                     (REFERENCE_IMAGE_EXTENSIONS, MAX_REFERENCE_IMAGE_FILE_SIZE)
                 }
-                InputKind::Reference => (&["pdf"], MAX_INPUT_PDF_FILE_SIZE),
+                InputKind::Reference => (&["pdf"], pdf_limit),
             };
             validate_input_file(&path_value, allowed_exts, Some(max_size))
                 .map_err(|error| DesktopError::new("PATH_NOT_AUTHORIZED", error.message))?;
@@ -1383,6 +1410,43 @@ mod tests {
     fn unselected_unc_paths_are_rejected_without_io() {
         let auth = PathAuthorizer::default();
         assert!(!auth.is_authorized_path(r"\\unselected.invalid\share\private.pdf"));
+    }
+
+    #[test]
+    fn large_scan_permission_is_scoped_to_one_source_and_still_requires_a_grant() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("large.pdf");
+        let file = fs::File::create(&path).unwrap();
+        file.set_len(MAX_INPUT_PDF_FILE_SIZE + 1).unwrap();
+        drop(file);
+        let auth = PathAuthorizer::default();
+        let scan = json!({"pdf_path":path,"scan_source":true});
+        assert!(auth
+            .validate_engine_param_paths("pdf_split.validate", &scan)
+            .is_err());
+        auth.authorize_file(&path).unwrap();
+        assert!(auth
+            .validate_engine_param_paths("pdf_split.validate", &scan)
+            .is_ok());
+        assert!(auth
+            .validate_engine_param_paths("pdf_split.validate", &json!({"pdf_path":path}))
+            .is_err());
+        assert!(auth
+            .validate_engine_param_paths("scan_split.scan_only", &scan)
+            .is_ok());
+        for action in ["thumbnails", "segments"] {
+            let single = json!({"action":action, "files":[path],"options":{}});
+            assert!(auth
+                .validate_engine_param_paths("pdf_tools.run", &single)
+                .is_ok());
+        }
+        for action in ["inspect", "assemble"] {
+            let single = json!({"action":action, "files":[path],"options":{}});
+            assert!(auth
+                .validate_engine_param_paths("pdf_tools.run", &single)
+                .is_err());
+        }
+        assert!(!is_scan_source("thumbnails", 2));
     }
 
     #[test]

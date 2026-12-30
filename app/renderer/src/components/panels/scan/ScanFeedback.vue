@@ -14,7 +14,7 @@ const batch = ref(0);
 const limit = 12;
 const total = computed(() => props.result.markers?.length || 0);
 const visibleMarkers = computed(() => props.result.markers?.slice(batch.value * limit, (batch.value + 1) * limit) || []);
-watch(() => props.result, () => { batch.value = 0; details.value = false; });
+watch(() => props.result, () => { batch.value = 0; });
 
 async function copyReport() {
   if (copying.value) return;

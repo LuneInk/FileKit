@@ -13,7 +13,10 @@ use rqrr::BitGrid;
 use rxing::common::{DetectorRXingResult, GlobalHistogramBinarizer, HybridBinarizer};
 use rxing::multi::qrcode::QRCodeMultiReader;
 use rxing::multi::MultipleBarcodeReader;
-use rxing::qrcode::{detector::Detector, QRCodeReader};
+use rxing::qrcode::{
+    detector::{Detector, FinderPatternFinder},
+    QRCodeReader,
+};
 use rxing::{BarcodeFormat, BinaryBitmap, DecodeHints, Luma8Source, Point, Reader};
 use serde::{Deserialize, Serialize};
 
@@ -207,6 +210,115 @@ fn qr_hints() -> DecodeHints {
     }
 }
 
+pub(crate) enum Screen {
+    Clear,
+    Uncertain,
+    Decoded(QrDetectDetails),
+}
+
+/// A small, faded code can vanish when each local block is thresholded
+/// independently. Reuse the scratch matrix from the inverted pass to try
+/// a light paper background. Require a complete finder triple before decoding.
+fn faint_finders(
+    gray: &GrayImage,
+    matrix: &mut rxing::common::BitMatrix,
+    hints: &DecodeHints,
+) -> bool {
+    const PAPER_THRESHOLD: u8 = 192;
+    matrix.clear();
+    for (y, row) in gray
+        .as_raw()
+        .chunks_exact(gray.width() as usize)
+        .enumerate()
+    {
+        for (x, &luma) in row.iter().enumerate() {
+            if luma < PAPER_THRESHOLD {
+                matrix.set(x as u32, y as u32);
+            }
+        }
+    }
+    FinderPatternFinder::new(matrix).find(hints).is_ok()
+}
+
+/// Cheap rejection of ordinary document pages before the expensive multi-reader,
+/// rotation, contrast and DPI passes. Never count a finder as a decoded marker.
+/// Look for two centres or one confirmed on multiple rows. A lone crossing
+/// on a single row is common in printed text and tables. Check both polarities
+/// at the requested resolution. Deep search bypasses this heuristic.
+pub(crate) fn screen(gray: &GrayImage, decode: Option<&str>) -> Screen {
+    let (w, h) = gray.dimensions();
+    if uniform(gray) {
+        return Screen::Clear;
+    }
+    if w.min(h) < 64 {
+        return Screen::Uncertain;
+    }
+    let Ok(source) = Luma8Source::new_with_slice(gray.as_raw(), w, h) else {
+        return Screen::Uncertain;
+    };
+    let mut bitmap = BinaryBitmap::new(HybridBinarizer::new(source));
+    let hints = qr_hints();
+    let plausible = |image: &BinaryBitmap<_>| {
+        let mut finder = FinderPatternFinder::new(image.get_black_matrix());
+        if finder.find(&hints).is_ok() {
+            return true;
+        }
+        let centers = finder.getPossibleCenters();
+        centers.len() >= 2 || centers.iter().any(|p| p.getCount() >= 2)
+    };
+    let mut variant = "original";
+    if !plausible(&bitmap) {
+        bitmap.invert();
+        if !plausible(&bitmap) {
+            if !faint_finders(gray, bitmap.get_black_matrix_mut(), &hints) {
+                return Screen::Clear;
+            }
+            variant = "paper";
+        }
+    }
+    // The full-resolution binary image is already available. Reuse
+    // it on the worker. A mismatch must still try the full multi-variant
+    // search, including other codes and both polarities, in document order.
+    if let Some(required) = decode {
+        let items = read_multiple(&mut bitmap, w, h, Rotation::Deg0, &hints);
+        if let Some(bbox) = select_matching_bbox(&items, required) {
+            return Screen::Decoded(QrDetectDetails {
+                candidate_present: true,
+                candidate_confident: true,
+                variant: variant.into(),
+                bbox: Some(bbox),
+                infos: items.into_iter().map(|(text, _)| text).collect(),
+                diagnostics: vec![],
+            });
+        }
+    }
+    Screen::Uncertain
+}
+
+fn read_multiple(
+    bitmap: &mut BinaryBitmap<HybridBinarizer<Luma8Source<'_>>>,
+    orig_w: u32,
+    orig_h: u32,
+    rot: Rotation,
+    hints: &DecodeHints,
+) -> Vec<DecodedQr> {
+    let mut found = Vec::new();
+    let mut multi = QRCodeMultiReader::default();
+    if let Ok(results) = multi.decode_multiple_with_hints(bitmap, hints) {
+        for r in results {
+            if *r.getBarcodeFormat() != BarcodeFormat::QR_CODE {
+                continue;
+            }
+            let text = r.getText().trim();
+            if !text.is_empty() {
+                let bbox = rxing_points_bbox(r.getPoints(), orig_w, orig_h, rot);
+                found.push((text.to_owned(), bbox));
+            }
+        }
+    }
+    found
+}
+
 fn quad_to_norm_bbox(quad: &Quad, w: u32, h: u32) -> Option<NormalizedBox> {
     if w == 0 || h == 0 {
         return None;
@@ -295,19 +407,7 @@ fn run_rxing_qr_pass(
     // 1) Multi-QR detector using HybridBinarizer
     if let Ok(source) = Luma8Source::new_with_slice(raw, w, h) {
         let mut bitmap = BinaryBitmap::new(HybridBinarizer::new(source));
-        let mut multi = QRCodeMultiReader::default();
-        if let Ok(results) = multi.decode_multiple_with_hints(&mut bitmap, hints) {
-            for r in results {
-                if *r.getBarcodeFormat() != BarcodeFormat::QR_CODE {
-                    continue;
-                }
-                let text = r.getText().trim().to_string();
-                if !text.is_empty() {
-                    let bbox = rxing_points_bbox(r.getPoints(), orig_w, orig_h, rot);
-                    found.push((text, bbox));
-                }
-            }
-        }
+        found = read_multiple(&mut bitmap, orig_w, orig_h, rot, hints);
     }
 
     if !found.is_empty() {
@@ -524,7 +624,7 @@ fn quad_stats(quad: &Quad) -> (f64, f64, f64, (f64, f64, f64, f64)) {
 ///
 /// Checks QR structure without decoding text.
 pub fn qr_detect_confident(img: &RgbImage) -> (bool, f64, f64, f64) {
-    let c = confidence(rgb_to_gray(img));
+    let c = confidence(&rgb_to_gray(img));
     (c.present, c.area, c.aspect, c.solidity)
 }
 
@@ -546,9 +646,9 @@ fn uniform(gray: &GrayImage) -> bool {
 
 /// Presence-only mode never requests the QR payload, including during fallback.
 /// Both libraries expose finder geometry independently from text decoding.
-pub(crate) fn confidence(gray: GrayImage) -> Candidate {
+pub(crate) fn confidence(gray: &GrayImage) -> Candidate {
     let (w, h) = gray.dimensions();
-    if w < 10 || h < 10 || uniform(&gray) {
+    if w < 10 || h < 10 || uniform(gray) {
         return Candidate::default();
     }
     let area_threshold = 55.0f64.max(0.00006 * (w as f64 * h as f64));
@@ -571,7 +671,7 @@ pub(crate) fn confidence(gray: GrayImage) -> Candidate {
         }
         best.present
     };
-    if inspect(&gray) || inspect(&invert_gray(&gray)) {
+    if inspect(gray) || inspect(&invert_gray(gray)) {
         return best;
     }
     let Ok(source) = Luma8Source::new_with_slice(gray.as_raw(), w, h) else {
@@ -617,7 +717,7 @@ fn select_matching_bbox(items: &[DecodedQr], required_text: &str) -> Option<Norm
     None
 }
 
-fn update_cache_on_hit(cache: &mut Option<&mut QrScanCache>, details: &QrDetectDetails) {
+pub(crate) fn update_cache_on_hit(cache: &mut Option<&mut QrScanCache>, details: &QrDetectDetails) {
     if let Some(c) = cache.as_deref_mut() {
         if let Some(bbox) = details.bbox {
             c.bbox = Some(bbox);
@@ -630,7 +730,7 @@ fn update_cache_on_hit(cache: &mut Option<&mut QrScanCache>, details: &QrDetectD
     }
 }
 
-fn update_cache_on_miss(cache: &mut Option<&mut QrScanCache>) {
+pub(crate) fn update_cache_on_miss(cache: &mut Option<&mut QrScanCache>) {
     if let Some(c) = cache.as_deref_mut() {
         c.misses += 1;
         if c.misses >= 3 {
@@ -663,18 +763,17 @@ pub fn detect_qrcodes(
     cache: Option<&mut QrScanCache>,
     cancel: Option<&dyn CancelCheck>,
 ) -> QrDetectDetails {
-    detect_with_gray(img, effort, text_contains, cache, cancel, rgb_to_gray)
+    detect_gray(&rgb_to_gray(img), effort, text_contains, cache, cancel)
 }
-pub(crate) fn detect_with_gray(
-    img: &RgbImage,
+pub(crate) fn detect_gray(
+    gray: &GrayImage,
     effort: u32,
     text_contains: &str,
     mut cache: Option<&mut QrScanCache>,
     cancel: Option<&dyn CancelCheck>,
-    gray_image: impl Fn(&RgbImage) -> GrayImage,
 ) -> QrDetectDetails {
     let mut details = QrDetectDetails::default();
-    let (w, h) = img.dimensions();
+    let (w, h) = gray.dimensions();
     if w <= 2 || h <= 2 {
         return details;
     }
@@ -699,8 +798,7 @@ pub(crate) fn detect_with_gray(
         if x2.saturating_sub(x1) >= 16 && y2.saturating_sub(y1) >= 16 {
             let cw = x2 - x1;
             let ch = y2 - y1;
-            let crop_rgb = crop_imm(img, x1, y1, cw, ch).to_image();
-            let crop_gray = gray_image(&crop_rgb);
+            let crop_gray = crop_imm(gray, x1, y1, cw, ch).to_image();
             let (raw_items, _) = decode_qr_image_with_quads(&crop_gray, required_text);
 
             // Remap crop-normalized bboxes back to full-image normalized coordinates.
@@ -738,12 +836,11 @@ pub(crate) fn detect_with_gray(
     }
 
     // 2. Full-image "original" pass.
-    let gray = gray_image(img);
-    if uniform(&gray) {
+    if uniform(gray) {
         update_cache_on_miss(&mut cache);
         return details;
     }
-    let (orig_items, mut candidate_quads) = decode_qr_image_with_quads(&gray, required_text);
+    let (orig_items, mut candidate_quads) = decode_qr_image_with_quads(gray, required_text);
     let orig_infos: Vec<String> = orig_items.iter().map(|(t, _)| t.clone()).collect();
     if !orig_infos.is_empty() {
         details.candidate_present = true;
@@ -781,11 +878,11 @@ pub(crate) fn detect_with_gray(
             return details;
         }
         let processed = match variant_name {
-            "contrast" => clahe(&gray, 2.0, 8, 8),
-            "otsu" => otsu_threshold(&gray),
+            "contrast" => clahe(gray, 2.0, 8, 8),
+            "otsu" => otsu_threshold(gray),
             "adaptive" => {
                 let block = ((w.min(h) / 40) | 1).clamp(15, 51);
-                adaptive_gaussian_threshold(&gray, block, 5)
+                adaptive_gaussian_threshold(gray, block, 5)
             }
             _ => continue,
         };
@@ -856,7 +953,7 @@ pub(crate) fn detect_with_gray(
         let Some(h_mat) = compute_homography_4pt(&ordered, &dst) else {
             continue;
         };
-        let warped = warp_perspective_gray(&gray, &h_mat, canvas_size, canvas_size, 255);
+        let warped = warp_perspective_gray(gray, &h_mat, canvas_size, canvas_size, 255);
         let (warped_items, _) = decode_qr_image_with_quads(&warped, required_text);
         let warped_infos: Vec<String> = warped_items.iter().map(|(t, _)| t.clone()).collect();
         if !warped_infos.is_empty() {
@@ -980,10 +1077,36 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn faint_code_survives_precheck_but_still_needs_a_matching_payload() {
+        let mut gray = rgb_to_gray(&render_qr_rgb("faint-archive", 132));
+        for pixel in gray.as_mut() {
+            *pixel = if *pixel == 0 { 181 } else { 203 };
+        }
+        // The local contrast is below the adaptive binarizer's cutoff.
+        let Screen::Decoded(hit) = screen(&gray, Some("archive")) else {
+            panic!("faint QR was not decoded");
+        };
+        assert_eq!(hit.variant, "paper");
+        assert!(hit.bbox.is_some());
+        assert_eq!(hit.infos, vec!["faint-archive"]);
+        assert!(matches!(screen(&gray, Some("other")), Screen::Uncertain));
+        assert!(matches!(screen(&gray, None), Screen::Uncertain));
+    }
+
+    #[test]
     fn test_qr_decode_normal_inverted_rotated_and_reject_code128() {
         let qr = render_qr_rgb("scan-marker-2026", 300);
 
         // Normal
+        assert!(matches!(
+            screen(&rgb_to_gray(&qr), Some("marker")),
+            Screen::Decoded(_)
+        ));
+        assert!(matches!(
+            screen(&rgb_to_gray(&qr), Some("other")),
+            Screen::Uncertain
+        ));
+        assert!(matches!(screen(&rgb_to_gray(&qr), None), Screen::Uncertain));
         let d_norm = detect_qrcodes(&qr, 144, "", None, None);
         assert_eq!(d_norm.infos, vec!["scan-marker-2026"]);
         assert_eq!(d_norm.variant, "original");
@@ -995,15 +1118,31 @@ pub(crate) mod tests {
             p.0 = [255 - p.0[0], 255 - p.0[1], 255 - p.0[2]];
         }
         let d_inv = detect_qrcodes(&qr_inv, 144, "", None, None);
+        assert!(!matches!(
+            screen(&rgb_to_gray(&qr_inv), Some("")),
+            Screen::Clear
+        ));
         assert_eq!(d_inv.infos, vec!["scan-marker-2026"]);
 
         // Rotated 90° clockwise
         let qr_rot90 = rotate90(&qr);
+        assert!(!matches!(
+            screen(&rgb_to_gray(&qr_rot90), Some("")),
+            Screen::Clear
+        ));
         let d_rot = detect_qrcodes(&qr_rot90, 144, "", None, None);
         assert_eq!(d_rot.infos, vec!["scan-marker-2026"]);
 
         // Code128 MUST be rejected
         let code128 = render_code128b_rgb("scan-marker", 3, 180);
+        assert!(matches!(
+            screen(&rgb_to_gray(&code128), Some("")),
+            Screen::Clear
+        ));
+        assert!(matches!(
+            screen(&GrayImage::new(512, 256), Some("")),
+            Screen::Clear
+        ));
         let d_c128 = detect_qrcodes(&code128, 144, "", None, None);
         assert!(
             d_c128.infos.is_empty(),
@@ -1092,9 +1231,9 @@ pub(crate) mod tests {
         }
         for image in [&qr, &rotate90(&qr), &rotate180(&qr), &rotate270(&qr)] {
             let gray = rgb_to_gray(image);
-            let candidate = confidence(gray.clone());
+            let candidate = confidence(&gray);
             assert!(candidate.present && candidate.bbox.is_some());
-            assert!(confidence(invert_gray(&gray)).present);
+            assert!(confidence(&invert_gray(&gray)).present);
         }
     }
 }

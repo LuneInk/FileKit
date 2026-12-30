@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import { ref, nextTick, onMounted, onBeforeUnmount, onActivated, onDeactivated, computed, watch } from "vue";
 import { useUpdates } from "../../composables/useUpdates";
+import { performanceLabel } from "./scan/scan-options";
+import { scanPerformance } from "./scan/scan-feedback";
 import AppIcon from "../common/AppIcon.vue";
 import AppSelect from "../common/AppSelect.vue";
 import AppTabs from "../common/AppTabs.vue";
@@ -317,8 +319,13 @@ function formatScanOptions(rawOptions: unknown) {
   if (Number.isFinite(Number(options.ratio))) parts.push(`比例 ${Number(options.ratio)}`);
   if (Number.isFinite(Number(options.min_inlier_ratio))) parts.push(`内点比例 ${Number(options.min_inlier_ratio)}`);
   if (Number.isFinite(Number(options.ransac_reproj_threshold))) parts.push(`RANSAC ${Number(options.ransac_reproj_threshold)}`);
-  if (options.enable_multithread === true) parts.push("多线程处理");
-  if (options.enable_gpu === true) parts.push("OpenCL 加速");
+  if (options.qrcode_precheck === true) parts.push("二维码定位预检");
+  const perfMode = performanceLabel(options.performance_mode);
+  if (perfMode) parts.push(perfMode + "模式");
+  if (!perfMode || options.performance_mode === "custom") {
+    if (options.enable_multithread === true) parts.push("多线程处理");
+    if (options.enable_gpu === true) parts.push("OpenCL 加速");
+  }
   return parts.length ? `\n  配置：${parts.join(" · ")}` : "";
 }
 
@@ -341,12 +348,14 @@ function formatPerformanceStats(rawStats: unknown) {
   const pagesScanned = Number(stats.pages_scanned || 0);
   const pagesSkipped = Number(stats.pages_skipped || 0);
   const markerCount = Number(stats.markers_found || 0);
-  const pageScanSeconds = Number(stats.page_scan_seconds);
   const lines = [
-    `识别阶段：${formatDuration(stats.scan_seconds)}${Number.isFinite(pageScanSeconds) ? ` · 页面扫描 ${formatDuration(pageScanSeconds)}` : ""} · 实际处理 ${pagesScanned} 页 · 跳过 ${pagesSkipped} 页 · 命中 ${markerCount} 页`,
-    `阶段：渲染 ${formatDuration(stats.render_seconds)} · 二维码 ${formatDuration(stats.qr_seconds)} · 印章 ${formatDuration(stats.stamp_seconds)} · 特征 ${formatDuration(stats.feature_seconds)} · 其他 ${formatDuration(stats.other_seconds)}`,
+    `识别用时 ${formatDuration(stats.scan_seconds)} · 实际处理 ${pagesScanned} 页 · 跳过 ${pagesSkipped} 页 · 命中 ${markerCount} 页`,
+    `累计用时（并行阶段可能重叠） · 渲染 ${formatDuration(stats.render_seconds)} · 二维码 ${formatDuration(stats.qr_seconds)} · 印章 ${formatDuration(stats.stamp_seconds)} · 特征 ${formatDuration(stats.feature_seconds)}`,
     `辅助：DPI兜底 ${formatDuration(stats.dpi_fallback_seconds)}（${Number(stats.dpi_fallback_hits || 0)}/${Number(stats.dpi_fallback_attempts || 0)}） · 分段 ${formatDuration(stats.build_seconds)} · 写入 ${formatDuration(stats.write_seconds)}`,
   ];
+  const perf = scanPerformance(stats);
+  if (perf) lines.unshift(perf);
+  if (Number(stats.qr_precheck_pages)) lines.push(`二维码预检 ${stats.qr_precheck_pages} 页 · 其中 ${stats.qr_rejected_pages} 页无需进一步识别`);
   if (Number.isFinite(Number(stats.stamp_hits)) || Number.isFinite(Number(stats.qr_hits)) || Number.isFinite(Number(stats.feature_hits))) {
     lines.push(`命中来源：印章 ${Number(stats.stamp_hits || 0)} 页 · 二维码 ${Number(stats.qr_hits || 0)} 页 · 特征点 ${Number(stats.feature_hits || 0)} 页 · 全部未命中 ${Math.max(0, pagesScanned - markerCount)} 页`);
   }
@@ -668,7 +677,13 @@ async function openDataDir() {
 
 <template>
   <div class="about-shell panel-shell panel-shell-responsive">
-    <AppTabs id="settings" class="settings-tabs" :model-value="activeSettingsTab" label="设置分组" :options="settingsTabs.map((tab) => ({ value: tab.key, label: tab.label }))" @update:model-value="activeSettingsTab = $event as SettingsTab" />
+    <header class="settings-heading">
+      <div class="settings-heading-left">
+        <h1>设置</h1>
+        <span class="settings-heading-note">运行日志、版本更新与本地处理说明</span>
+      </div>
+      <AppTabs id="settings" class="settings-tabs" :model-value="activeSettingsTab" label="设置分组" :options="settingsTabs.map((tab) => ({ value: tab.key, label: tab.label }))" @update:model-value="activeSettingsTab = $event as SettingsTab" />
+    </header>
 
     <div class="settings-content">
       <Transition name="settings-view">
@@ -902,11 +917,42 @@ async function openDataDir() {
 </template>
 
 <style scoped>
+.settings-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  min-height: 46px;
+  padding: 6px 14px;
+  background: var(--color-surface);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--surface-top-rim), var(--glass-shadow-soft);
+  flex-shrink: 0;
+}
+.settings-heading-left {
+  display: flex;
+  align-items: baseline;
+  gap: 12px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.settings-heading h1 {
+  font-size: 16px;
+  font-weight: 650;
+  color: var(--color-gray-900);
+  margin: 0;
+}
+.settings-heading-note {
+  font-size: 12px;
+  color: var(--color-text-secondary);
+}
 .settings-tabs {
   align-items: center;
   flex-shrink: 0;
-  align-self: flex-start;
-  max-width: 300px;
+  width: 240px;
+  max-width: 100%;
 }
 .settings-tab {
   min-width: 74px;
@@ -1148,13 +1194,38 @@ async function openDataDir() {
   font-size: 12px;
 }
 .about-technical summary {
+  list-style: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
   cursor: pointer;
   width: fit-content;
   padding: 4px 0;
-  font-weight: 500;
+  font-weight: 600;
+  color: var(--color-gray-700);
+  user-select: none;
+}
+.about-technical summary::-webkit-details-marker {
+  display: none;
+}
+.about-technical summary::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  flex-shrink: 0;
+  border-right: 1.6px solid var(--color-gray-500);
+  border-bottom: 1.6px solid var(--color-gray-500);
+  transform: translateX(-1px) rotate(-45deg);
+  transition: transform var(--transition-fast), border-color var(--transition-fast);
+}
+.about-technical[open] > summary::before {
+  transform: translateY(-1px) rotate(45deg);
 }
 .about-technical summary:hover {
   color: var(--color-gray-900);
+}
+.about-technical summary:hover::before {
+  border-color: var(--color-primary);
 }
 .arch-list {
   display: grid;
@@ -1196,9 +1267,9 @@ async function openDataDir() {
   align-items: center;
   gap: 6px;
 }
-.update-status.loading { border-color: var(--color-border); background: var(--color-gray-50); color: var(--color-gray-600); }
-.update-status.error { border-color: color-mix(in srgb, var(--color-danger) 22%, transparent); background: color-mix(in srgb, var(--color-danger-bg) 42%, transparent); color: var(--color-danger); }
-.update-status.ok { border-color: color-mix(in srgb, var(--color-success) 20%, transparent); background: color-mix(in srgb, var(--color-success-bg) 38%, transparent); color: var(--color-success); }
+.update-status.loading { border-color: var(--color-border); background: var(--color-surface-subtle); color: var(--color-text-secondary); }
+.update-status.error { border-color: var(--color-danger-border); background: var(--color-danger-surface); color: var(--color-danger-text); }
+.update-status.ok { border-color: var(--color-success-border); background: var(--color-success-surface); color: var(--color-success-text); }
 .update-status.info { border-color: var(--color-info-border); background: var(--color-info-surface); color: var(--color-info-text); }
 .release-panel {
   flex: 1;
@@ -1441,7 +1512,7 @@ async function openDataDir() {
   color: var(--color-gray-900);
 }
 .log-tool-button:disabled {
-  cursor: default;
+  cursor: not-allowed;
   opacity: 0.45;
 }
 .log-filter-select {
@@ -1453,12 +1524,12 @@ async function openDataDir() {
 .log-search {
   flex: 1 1 180px;
   min-width: 140px;
-  height: 30px;
+  height: 32px;
 }
 .log-error {
-  color: var(--color-danger);
-  background: var(--color-danger-bg);
-  border: 1px solid color-mix(in srgb, var(--color-danger) 24%, transparent);
+  color: var(--color-danger-text);
+  background: var(--color-danger-surface);
+  border: 1px solid var(--color-danger-border);
 }
 .log-placeholder {
   padding: 12px;
@@ -1502,8 +1573,6 @@ async function openDataDir() {
 .log-level-badge { flex-shrink: 0; font-weight: 600; }
 .log-record-source, .log-record-time { color: var(--color-text-secondary); flex-shrink: 0; }
 .log-record-detail { padding: 10px 0 2px; margin-top: 8px; border-top: 1px solid var(--color-border); }
-.technical-details summary { cursor: pointer; font-weight: 600; color: var(--color-gray-700); font-size: 13px; }
-.technical-details .arch-list { margin-top: 12px; }
 .update-idle-help { margin-top: 12px; font-size: 12px; line-height: 1.8; }
 .log-record-success {
   border-left-color: var(--color-success);

@@ -1,8 +1,34 @@
 import { describe, expect, it } from "vitest";
 import { buildOptions, defaultScanForm, detectors, expandedRoi, readScanForm, scanProblem } from "./scan-options";
-import { formatProbe, formatQuickScan } from "./scan-feedback";
+import { formatProbe, formatQuickScan, scanPerformance, scanProgressDetail } from "./scan-feedback";
 
 describe("scan rule boundaries", () => {
+  it("separates resource scheduling from detection and restores previous manual controls", () => {
+    const form = defaultScanForm();
+    expect(buildOptions(form, true)).toMatchObject({
+      performance_mode: "smart", qrcode_precheck: true, qrcode_skip_pages: 0, dpi: 220,
+    });
+    const custom = readScanForm({ enable_multithread: true, enable_gpu: true, qrcode_precheck: false });
+    expect(custom.performance_mode).toBe("custom");
+    for (const mode of ["eco", "performance", "smart"] as const) {
+      custom.performance_mode = mode;
+      expect(buildOptions(custom, true)).toMatchObject({
+        performance_mode: mode, enable_gpu: false, enable_multithread: false, qrcode_precheck: false, dpi: 220,
+      });
+    }
+    custom.performance_mode = "custom";
+    expect(buildOptions(custom, true)).toMatchObject({ enable_gpu: true, enable_multithread: true });
+    expect(readScanForm({ performance_mode: "constructor" }).performance_mode).toBe("smart");
+  });
+
+  it("shows checkpoint count, remaining time and actual fallback separately", () => {
+    expect(scanProgressDetail(701, 65)).toBe("已记录 701 个标记 · 预计还需 2 分钟");
+    expect(scanProgressDetail(0, 15)).toContain("15 秒");
+    expect(scanProgressDetail(undefined, NaN)).toBe("");
+    expect(scanPerformance({ performance_mode: "performance", threads: 8, peak_in_flight: 3, gpu_fallback: true }))
+      .toContain("OpenCL 已回退至 CPU");
+    expect(scanPerformance({})).toBe("");
+  });
   it("defaults to independent stamp and QR detection and distinguishes any from all", () => {
     const form = defaultScanForm();
     expect(buildOptions(form, false)).toMatchObject({
@@ -81,6 +107,12 @@ describe("scan rule boundaries", () => {
     expect(buildOptions(form, false)).toMatchObject({ min_segment_pages: 4, max_segment_pages: 0 });
   });
 
+  it("shows a weak-stamp advisory without changing the single-page decision", () => {
+    const result = formatProbe({ marked: false, page_index: 0, suspect_reason: "stamp_weak" }, defaultScanForm());
+    expect(result.lines).toContain("建议复核 · 疑似淡章或细小章");
+    expect(result.matched).toBe(false);
+  });
+
   it("keeps per-detector evidence even when a required condition was not met", () => {
     const hits = [{ kind: "stamp", bbox: [0.3, 0.2, 0.1, 0.1] }];
     const result = formatProbe({
@@ -96,10 +128,21 @@ describe("scan rule boundaries", () => {
   it("reports skipped pages separately and counts short and long groups", () => {
     const result = formatQuickScan({
       total_pages: 10, marker_pages: [0, 3, 9],
+      suspect_pages: [
+        { page_index: 2, reason: "qr_undecoded", text: "private data" },
+        { page_index: 2, reason: "feature_borderline" },
+        { page_index: 5, reason: "unknown" },
+        { page_index: 9, reason: "stamp_borderline" },
+        { page_index: 10, reason: "feature_borderline" },
+      ],
       suspect_segments: [{ reason: "short" }, { reason: "long" }],
       performance_stats: { pages_skipped: 2, pages_scanned: 8 },
     });
     expect(result.markers).toEqual([1, 4, 10]);
+    expect(result.report?.suspectPages).toEqual([
+      { page_index: 2, reason: "qr_undecoded" }, { page_index: 9, reason: "stamp_borderline" },
+    ]);
+    expect(result.lines.join(" ")).toContain("第 3、10 页");
     expect(result.lines.join(" ")).toMatch(/检查 8 页.*跳过 2 页.*1 个短段.*1 个长段/);
   });
 });

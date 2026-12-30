@@ -217,7 +217,12 @@ fn plan(
 pub fn preview(method: &str, p: &Value, job: &Job<'_>) -> Result<Value> {
     if method == "pdf_split.validate" {
         let path = p["pdf_path"].as_str().unwrap_or_default();
-        return Ok(match Source::open(path, None, job.guard, job.ctl) {
+        let open = if p["scan_source"] == true {
+            Source::open_scan
+        } else {
+            Source::open
+        };
+        return Ok(match open(path, None, job.guard, job.ctl) {
             Ok(src) if !src.image => json!({
                 "valid":true,"page_count":src.count,"signature":src.signature,"message":"OK"
             }),
@@ -292,7 +297,7 @@ pub fn preview(method: &str, p: &Value, job: &Job<'_>) -> Result<Value> {
 }
 
 pub fn save_range(
-    doc: &lopdf::Document,
+    doc: &crate::assemble::IndexedDocument<'_>,
     range: [usize; 2],
     dir: &Path,
     name: &str,
@@ -316,7 +321,7 @@ pub fn save_range(
         })
         .collect();
     let mut builder = Assembler::new(selected.len())?;
-    builder.import(doc, &selected, job.ctl)?;
+    builder.import_indexed(doc, &selected, job.ctl)?;
     let mut result = builder.finish(name)?;
     job.publish_pdf(dir, name, unit, &mut result, false)
 }
@@ -339,6 +344,7 @@ pub fn run(p: &Value, job: &Job<'_>) -> Result<Value> {
             count = src.count;
             let doc = src.structure()?;
             let plan = plan(path, cfg, &src, Some(&doc))?;
+            let doc = crate::assemble::IndexedDocument::new(&doc);
             for (i, part) in plan.outputs.iter().enumerate() {
                 job.step("输出分卷", i, plan.outputs.len())?;
                 let unit = format!("split:{idx}:{i}");

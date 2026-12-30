@@ -1,7 +1,7 @@
 //! Crash recovery compatible with the v1 snapshot and per-unit JSONL journal.
 //! No stdout, credential, renderer preview or OCR content is persisted here.
 use crate::records::{err, now, read, Result};
-use filekit_core::atomic::write_bytes_atomic;
+use filekit_core::{atomic::write_bytes_atomic, scan_types::read_suspects};
 use serde_json::{json, Value};
 use std::{
     collections::{HashMap, HashSet},
@@ -443,6 +443,8 @@ impl Journal {
         {
             return Err(invalid());
         }
+        let suspects = read_suspects(&data["suspect_pages_delta"], start as usize..next as usize)
+            .ok_or_else(invalid)?;
         let mut lower = start;
         for (marker, hit) in markers.iter().zip(evidence) {
             let index = marker.as_u64().ok_or_else(invalid)?;
@@ -455,10 +457,22 @@ impl Journal {
         if prior.is_null() {
             changes.push(json!(["set", ["checkpoint", "scan"], {
                 "next": next, "total": total, "signature": signature, "markers": markers,
-                "marker_evidence": evidence
+                "marker_evidence": evidence, "suspect_pages": suspects
             }]));
         } else {
             changes.push(json!(["set", ["checkpoint", "scan", "next"], next]));
+            if !suspects.is_empty() {
+                let op = if prior["suspect_pages"].is_array() {
+                    "append"
+                } else {
+                    "set"
+                };
+                changes.push(json!([
+                    op,
+                    ["checkpoint", "scan", "suspect_pages"],
+                    suspects
+                ]));
+            }
             if !markers.is_empty() {
                 let op = if prior["marker_evidence"].is_array() {
                     "append"
@@ -606,13 +620,25 @@ mod tests {
         journal.scan("scan", &delta(8, 2)).unwrap();
         assert!(journal.scan("scan", &delta(8, 2)).is_err());
         assert!(journal.scan("scan", &delta(16, 4)).is_err());
-        journal.scan("scan", &delta(16, 10)).unwrap();
+        let mut second = delta(16, 10);
+        second["suspect_pages_delta"] = json!([{"page_index":7,"reason":"qr_undecoded"}]);
+        assert!(journal.scan("scan", &second).is_err());
+        second["suspect_pages_delta"][0]["page_index"] = json!(9);
+        journal.scan("scan", &second).unwrap();
         drop(journal);
         let mut journal = Journal::open(dir.path());
         params["_resume_task_id"] = json!("scan");
         journal.create("resume", method, &params).unwrap();
-        journal.scan("resume", &delta(24, 23)).unwrap();
+        let mut last = delta(24, 23);
+        last["suspect_pages_delta"] = json!([{"page_index":23,"reason":"stamp_borderline"}]);
+        journal.scan("resume", &last).unwrap();
         let saved = journal.saved_scan("resume").unwrap();
+        assert_eq!(
+            saved["suspect_pages"],
+            json!([
+                {"page_index":9,"reason":"qr_undecoded"},{"page_index":23,"reason":"stamp_borderline"}
+            ])
+        );
         assert_eq!(saved["markers"], json!([2, 10, 23]));
         assert_eq!(saved["marker_evidence"][1]["page_index"], 10);
         journal

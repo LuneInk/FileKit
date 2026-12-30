@@ -3,8 +3,13 @@
 //! Combines HSV and CIE LAB red masking with 5x5 ellipse morphology,
 //! contour geometry, and a hollow-seal fill ratio.
 
+mod hints;
+
+use filekit_core::scan_types::SuspectReason;
+use hints::InkBounds;
 use std::collections::VecDeque;
 use std::f64::consts::PI;
+use std::sync::OnceLock;
 
 use image::{GrayImage, RgbImage};
 use imageproc::contours::{find_contours, BorderType};
@@ -27,6 +32,8 @@ pub struct StampDetectionResult {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bbox: Option<[i32; 4]>,
     pub fill_ratio: f64,
+    #[serde(skip)]
+    pub review: Option<SuspectReason>,
     pub diagnostics: Vec<String>,
 }
 
@@ -70,7 +77,7 @@ fn srgb_to_linear_lut() -> [f32; 256] {
 #[inline]
 fn is_hsv_red(r: u8, g: u8, b: u8) -> bool {
     let max_c = r.max(g).max(b);
-    if max_c < 35 {
+    if max_c < 35 || max_c != r {
         return false;
     }
     let min_c = r.min(g).min(b);
@@ -110,6 +117,11 @@ fn is_lab_red(r: u8, g: u8, b: u8, srgb_lut: &[f32; 256]) -> bool {
     // OpenCV D65 sRGB -> XYZ (only X and Y are required for a*).
     let x = (0.412453 * rl + 0.357580 * gl + 0.180423 * bl) / 0.950456;
     let y = 0.212671 * rl + 0.715160 * gl + 0.072169 * bl;
+    // The maximum slope of the Lab transfer function is 7.787. A difference
+    // this small cannot reach 27.5 in a*, even allowing for f32 rounding.
+    if x - y < 0.007 {
+        return false;
+    }
 
     let f = |t: f32| -> f32 {
         if t > 0.008856 {
@@ -123,59 +135,30 @@ fn is_lab_red(r: u8, g: u8, b: u8, srgb_lut: &[f32; 256]) -> bool {
     a8 > 155
 }
 
-fn dilate_ellipse5(src: &[u8], w: usize, h: usize) -> Vec<u8> {
-    let mut dst = vec![0u8; w * h];
-    let wi = w as isize;
-    let hi = h as isize;
-    for y in 0..h {
-        let yi = y as isize;
-        let out_row = &mut dst[y * w..(y + 1) * w];
-        for (x, out_px) in out_row.iter_mut().enumerate() {
-            let xi = x as isize;
-            let mut hit = 0u8;
-            for &(dx, dy) in &ELLIPSE_5X5_OFFSETS {
-                let nx = xi + dx;
-                let ny = yi + dy;
-                if nx >= 0
-                    && nx < wi
-                    && ny >= 0
-                    && ny < hi
-                    && src[ny as usize * w + nx as usize] != 0
-                {
-                    hit = 255;
-                    break;
+fn ellipse5<const DILATE: bool>(src: &[u8], w: usize, h: usize) -> Vec<u8> {
+    // A mask contains only 0 and 255. Combine contiguous row slices so the
+    // compiler can use vector instructions instead of testing 17 neighbours
+    // with bounds checks per pixel. Missing border pixels are neutral.
+    let mut dst = vec![if DILATE { 0 } else { 255 }; w * h];
+    for (y, row) in dst.chunks_exact_mut(w).enumerate() {
+        for (dx, dy) in ELLIPSE_5X5_OFFSETS {
+            let sy = y.wrapping_add_signed(dy);
+            if sy >= h || dx.unsigned_abs() >= w {
+                continue;
+            }
+            let len = w - dx.unsigned_abs();
+            let src_start = sy * w + dx.max(0) as usize;
+            let left = (-dx).max(0) as usize;
+            for (out, &input) in row[left..left + len]
+                .iter_mut()
+                .zip(&src[src_start..src_start + len])
+            {
+                if DILATE {
+                    *out |= input;
+                } else {
+                    *out &= input;
                 }
             }
-            *out_px = hit;
-        }
-    }
-    dst
-}
-
-fn erode_ellipse5(src: &[u8], w: usize, h: usize) -> Vec<u8> {
-    let mut dst = vec![0u8; w * h];
-    let wi = w as isize;
-    let hi = h as isize;
-    for y in 0..h {
-        let yi = y as isize;
-        let out_row = &mut dst[y * w..(y + 1) * w];
-        for (x, out_px) in out_row.iter_mut().enumerate() {
-            let xi = x as isize;
-            let mut all_set = true;
-            for &(dx, dy) in &ELLIPSE_5X5_OFFSETS {
-                let nx = xi + dx;
-                let ny = yi + dy;
-                if nx >= 0
-                    && nx < wi
-                    && ny >= 0
-                    && ny < hi
-                    && src[ny as usize * w + nx as usize] == 0
-                {
-                    all_set = false;
-                    break;
-                }
-            }
-            *out_px = if all_set { 255 } else { 0 };
         }
     }
     dst
@@ -284,16 +267,82 @@ pub fn detect_red_stamp(img: &RgbImage, page_area: Option<f64>) -> StampDetectio
 
 pub(crate) fn cpu_morphology(mut mask: Vec<u8>, wu: usize, hu: usize, open: bool) -> Vec<u8> {
     for _ in 0..2 {
-        mask = dilate_ellipse5(&mask, wu, hu);
+        mask = ellipse5::<true>(&mask, wu, hu);
     }
     for _ in 0..2 {
-        mask = erode_ellipse5(&mask, wu, hu);
+        mask = ellipse5::<false>(&mask, wu, hu);
     }
     if open {
-        mask = erode_ellipse5(&mask, wu, hu);
-        mask = dilate_ellipse5(&mask, wu, hu);
+        mask = ellipse5::<false>(&mask, wu, hu);
+        mask = ellipse5::<true>(&mask, wu, hu);
     }
     mask
+}
+
+/// Find the union of all red pixels during the existing parallel mask pass.
+/// Bounds are half-open and local to the user's selection, if any.
+fn red_bounds(img: &RgbImage, mask: &mut [u8]) -> InkBounds {
+    static LUT: OnceLock<[f32; 256]> = OnceLock::new();
+    let lut = LUT.get_or_init(srgb_to_linear_lut);
+    let width = img.width() as usize;
+    let rows = img
+        .as_raw()
+        .par_chunks_exact(width * 3)
+        .zip(mask.par_chunks_exact_mut(width))
+        .with_min_len(16_384_usize.div_ceil(width))
+        .enumerate()
+        .filter_map(|(y, (src, dst))| {
+            let mut left = width;
+            let mut right = 0;
+            let (mut pale_left, mut pale_right) = (width, 0);
+            for (x, (&[r, g, b], out)) in src.as_chunks::<3>().0.iter().zip(dst).enumerate() {
+                // JPEG paper and gray text often have a few levels of chroma
+                // noise. Neither color test can accept these near-neutral pixels.
+                if r.max(g).max(b) - r.min(g).min(b) < 7 {
+                    continue;
+                }
+                if is_hsv_red(r, g, b) || is_lab_red(r, g, b, lut) {
+                    *out = 255;
+                    left = left.min(x);
+                    right = x + 1;
+                } else if hints::reddish(r, g, b) {
+                    pale_left = pale_left.min(x);
+                    pale_right = x + 1;
+                }
+            }
+            let red = (left < right).then_some([left, y, right, y + 1]);
+            let (start, end) = (left.min(pale_left), right.max(pale_right));
+            (start < end).then_some((red, [start, y, end, y + 1]))
+        })
+        .collect();
+    InkBounds::from_rows(rows, img.height() as usize)
+}
+
+/// Each of the at most six ellipse passes has radius two. Keep a halo wider
+/// than their combined reach, clipped only at a real edge of the input.
+fn compact_mask(mask: &mut Vec<u8>, stride: usize, bounds: [usize; 4]) -> [usize; 4] {
+    const HALO: usize = 6 * 2 + 1;
+    let [x0, y0, x1, y1] = bounds;
+    let x = x0.saturating_sub(HALO);
+    let y = y0.saturating_sub(HALO);
+    let w = (x1 + HALO).min(stride) - x;
+    let h = (y1 + HALO).min(mask.len() / stride) - y;
+    if w < stride || y != 0 {
+        for row in 0..h {
+            let start = (y + row) * stride + x;
+            mask.copy_within(start..start + w, row * w);
+        }
+    }
+    mask.truncate(w * h);
+    [x, y, w, h]
+}
+
+// The score ranks contours, it is not a calibrated probability. Check
+// proximity to the actual geometry gates without relaxing the split rules.
+fn passes_shape(area: f64, aspect: f64, circularity: f64, solidity: f64, scale: f64) -> bool {
+    aspect <= 2.2 / scale
+        && ((area >= 0.0012 * scale && circularity >= 0.10 * scale && solidity >= 0.20 * scale)
+            || (area >= 0.0025 * scale && solidity >= 0.18 * scale))
 }
 
 pub(crate) fn detect_accelerated(
@@ -312,31 +361,23 @@ pub(crate) fn detect_accelerated(
 
     let wu = w as usize;
     let hu = h as usize;
-    let srgb_lut = srgb_to_linear_lut();
-
-    // Combine OpenCV HSV red mask and CIE LAB a* > 155 red mask via bitwise OR.
     let mut mask = vec![0u8; wu * hu];
-    img.as_raw()
-        .par_chunks_exact(3)
-        .zip(mask.par_iter_mut())
-        .with_min_len(16_384)
-        .for_each(|(px, out)| {
-            let (r, g, b) = (px[0], px[1], px[2]);
-            if is_hsv_red(r, g, b) || is_lab_red(r, g, b, &srgb_lut) {
-                *out = 255;
-            }
-        });
-
-    if !mask.contains(&255) {
-        return StampDetectionResult::default();
-    }
+    let base_area = page_area.unwrap_or((wu * hu) as f64).max(1.0);
+    let ink = red_bounds(img, &mut mask);
+    let Some(bounds) = ink.red else {
+        return StampDetectionResult {
+            review: ink.weak_hint(img, base_area),
+            ..Default::default()
+        };
+    };
+    let [origin_x, origin_y, wu, hu] = compact_mask(&mut mask, wu, bounds);
 
     // Release each scratch buffer as we go. An opening with a 5 px kernel
     // erases thin circular seals on low-resolution scans. Their speckles
     // are filtered by contour area and fill ratio below.
-    let open = page_area.unwrap_or((wu * hu) as f64) >= 1_600_000.0;
+    let open = base_area >= 1_600_000.0;
     let mask = gpu
-        .and_then(|g| g.morphology(&mask, w, h, open))
+        .and_then(|g| g.morphology(&mask, wu as u32, hu as u32, open))
         .unwrap_or_else(|| cpu_morphology(mask, wu, hu, open));
 
     // Pad with 1-pixel zero border so contours touching image edges are always found
@@ -353,12 +394,13 @@ pub(crate) fn detect_accelerated(
         .expect("padded buffer matches dimensions");
     let contours = find_contours::<i32>(&padded_img);
 
-    let base_area = (wu as f64 * hu as f64).max(page_area.unwrap_or(0.0));
+    let base_area = (w as f64 * h as f64).max(base_area);
     let min_area = 140.0f64.max(0.00035 * base_area);
 
     let mut best: Option<StampDetectionResult> = None;
     let mut best_score = 0.0f64;
     let mut candidates = 0usize;
+    let mut near_miss = false;
 
     for contour in contours {
         // Equivalent to OpenCV RETR_EXTERNAL.
@@ -424,6 +466,12 @@ pub(crate) fn detect_accelerated(
         let fill_ratio =
             compute_contour_fill_ratio(&mask, wu, &pts_i32, min_x, min_y, bw as usize, bh as usize);
         let area_ratio = area / base_area;
+        if (0.07..=0.85).contains(&fill_ratio)
+            && area_ratio <= 0.12
+            && passes_shape(area_ratio, aspect, circularity, solidity, 0.95)
+        {
+            near_miss = true;
+        }
         if !(0.0012..=0.12).contains(&area_ratio) || !(0.07..=0.85).contains(&fill_ratio) {
             continue;
         }
@@ -442,28 +490,44 @@ pub(crate) fn detect_accelerated(
                 aspect,
                 circularity,
                 solidity,
-                bbox: Some([min_x, min_y, bw, bh]),
+                bbox: Some([min_x + origin_x as i32, min_y + origin_y as i32, bw, bh]),
                 fill_ratio,
+                review: hints::rectangular(area, &hull).then_some(SuspectReason::StampFrame),
                 diagnostics: Vec::new(),
             });
         }
     }
 
+    let miss_hint = || {
+        near_miss
+            .then_some(SuspectReason::StampBorderline)
+            .or_else(|| ink.weak_hint(img, base_area))
+    };
     let Some(mut result) = best else {
         return StampDetectionResult {
-            present: false,
+            review: miss_hint(),
             candidates,
             ..Default::default()
         };
     };
 
-    let present = (result.area_ratio >= 0.0012
-        && result.circularity >= 0.10
-        && result.solidity >= 0.20
-        && result.aspect <= 2.2)
-        || (result.area_ratio >= 0.0025 && result.solidity >= 0.18 && result.aspect <= 2.2);
-
-    result.present = present;
+    let passes = |scale| {
+        passes_shape(
+            result.area_ratio,
+            result.aspect,
+            result.circularity,
+            result.solidity,
+            scale,
+        )
+    };
+    result.present = passes(1.);
+    result.review = if !result.present {
+        miss_hint()
+    } else if !passes(1.05) {
+        Some(SuspectReason::StampBorderline)
+    } else {
+        result.review
+    };
     result.candidates = candidates;
     result
 }
@@ -472,6 +536,102 @@ pub(crate) fn detect_accelerated(
 mod tests {
     use super::*;
     use image::Rgb;
+
+    #[test]
+    fn review_hints_find_pale_rings_below_red_headers_without_creating_splits() {
+        let mut page = RgbImage::from_pixel(600, 800, Rgb([252; 3]));
+        for x in 30..490 {
+            for y in 35..40 {
+                page.put_pixel(x, y, Rgb([201, 25, 34]));
+            }
+        }
+        assert!(detect_red_stamp(&page, None).review.is_none());
+        let pale = Rgb([241, 210, 211]);
+        imageproc::drawing::draw_hollow_circle_mut(&mut page, (357, 605), 43, pale);
+        imageproc::drawing::draw_hollow_circle_mut(&mut page, (357, 605), 42, pale);
+        let hint = detect_red_stamp(&page, None);
+        assert!(!hint.present);
+        assert_eq!(hint.review, Some(SuspectReason::StampWeak));
+        imageproc::drawing::draw_filled_circle_mut(&mut page, (357, 605), 43, pale);
+        let solid = detect_red_stamp(&page, None);
+        assert!(!solid.present && solid.review.is_none());
+    }
+
+    #[test]
+    fn frame_review_uses_the_orientation_of_the_mark() {
+        let rotated = [(0., 0.), (100., 5.), (98., 45.), (-2., 40.)];
+        assert!(hints::rectangular(4010., &rotated));
+        assert!(!hints::rectangular(3130., &rotated));
+    }
+
+    #[test]
+    fn compact_morphology_matches_full_masks_including_image_edges() {
+        let (w, h) = (117, 93);
+        for (cx, cy) in [
+            (0i32, 0i32),
+            (116, 92),
+            (63, 24),
+            (0, 60),
+            (93, 92),
+            (50, 45),
+        ] {
+            let img = RgbImage::from_fn(w, h, |x, y| {
+                let r2 = (x as i32 - cx).pow(2) + (y as i32 - cy).pow(2);
+                if (16..=169).contains(&r2) && (3 * x + y) % 13 != 0 {
+                    Rgb([218, 23, 24])
+                } else {
+                    Rgb([224; 3])
+                }
+            });
+            let mut full = vec![0u8; (w * h) as usize];
+            let bounds = red_bounds(&img, &mut full).red.unwrap();
+            let mut compact = full.clone();
+            let [x, y, width, height] = compact_mask(&mut compact, w as usize, bounds);
+            for open in [false, true] {
+                let expected = cpu_morphology(full.clone(), w as usize, h as usize, open);
+                let output = cpu_morphology(compact.clone(), width, height, open);
+                let mut restored = vec![0; full.len()];
+                for (row, pixels) in output.chunks_exact(width).enumerate() {
+                    let offset = (y + row) * w as usize + x;
+                    restored[offset..offset + width].copy_from_slice(pixels);
+                }
+                assert_eq!(restored, expected, "center={cx},{cy} open={open}");
+            }
+        }
+    }
+
+    #[test]
+    fn jpeg_neutral_shortcut_never_hides_a_red_pixel() {
+        let lut = srgb_to_linear_lut();
+        for r in 0u8..=255 {
+            for g in r.saturating_sub(6)..=r.saturating_add(6) {
+                for b in r.max(g).saturating_sub(6)..=r.min(g).saturating_add(6) {
+                    assert!(!is_hsv_red(r, g, b) && !is_lab_red(r, g, b, &lut));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mask_retains_disconnected_marks_and_matches_scalar_color_rules() {
+        let img = RgbImage::from_fn(509, 263, |x, y| {
+            if (x < 32 && y < 20) || (x > 470 && y > 240) {
+                Rgb([233, 0, 12])
+            } else {
+                Rgb([(x * y) as u8, x as u8, y as u8])
+            }
+        });
+        let lut = srgb_to_linear_lut();
+        let mut mask = vec![0; img.as_raw().len() / 3];
+        assert_eq!(red_bounds(&img, &mut mask).red, Some([0, 0, 509, 263]));
+        for (pixel, value) in img.pixels().zip(mask) {
+            let [r, g, b] = pixel.0;
+            assert_eq!(
+                value == 255,
+                is_hsv_red(r, g, b) || is_lab_red(r, g, b, &lut)
+            );
+        }
+    }
 
     fn draw_hollow_red_circle(img: &mut RgbImage, cx: f64, cy: f64, r: f64, thickness: f64) {
         let (w, h) = img.dimensions();
@@ -500,7 +660,8 @@ mod tests {
         );
         assert!(res.candidates >= 1);
         assert!(res.fill_ratio >= 0.07 && res.fill_ratio <= 0.85);
-        assert!(res.bbox.is_some());
+        let [x, y, w, h] = res.bbox.unwrap();
+        assert_eq!((x + w / 2, y + h / 2), (130, 130));
     }
 
     #[test]

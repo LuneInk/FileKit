@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    assemble::{Assembler, Selection},
+    assemble::{Assembler, IndexedDocument, Selection},
     overlay::{effective_ocr_dpi, page_needs_ocr, recognize_rotated, TextLayer},
     source::{dimensions, render, rotation},
 };
@@ -16,6 +16,7 @@ use std::{
     collections::{HashMap, HashSet},
     io::{Read, Seek, SeekFrom, Write},
     path::Path,
+    rc::Rc,
 };
 
 #[derive(Clone, Copy, Serialize, Deserialize, Debug)]
@@ -37,10 +38,16 @@ pub(crate) struct Sources<'a> {
     pub(crate) specs: Vec<Option<Info>>,
     pub(crate) expected: Option<&'a Vec<Value>>,
     pub(crate) job: &'a Job<'a>,
+    single_scan: bool,
+    snapshot: Option<Rc<Source>>,
 }
 impl Sources<'_> {
-    pub(crate) fn read(&mut self, i: usize) -> Result<Source> {
+    pub(crate) fn read(&mut self, i: usize) -> Result<Rc<Source>> {
         let path = self.paths.get(i).ok_or_else(|| error("来源编号超出范围"))?;
+        if let Some(src) = &self.snapshot {
+            self.job.ctl.check()?;
+            return Ok(src.clone());
+        }
         let expected = if let Some(values) = self.expected {
             Some(
                 values
@@ -51,7 +58,18 @@ impl Sources<'_> {
         } else {
             self.specs[i].as_ref().map(|info| info.signature.as_str())
         };
-        let src = Source::open(path, expected, self.job.guard, self.job.ctl)?;
+        let src = if self.single_scan {
+            let src = Rc::new(Source::open_scan(
+                path,
+                expected,
+                self.job.guard,
+                self.job.ctl,
+            )?);
+            self.snapshot = Some(src.clone());
+            src
+        } else {
+            Rc::new(Source::open(path, expected, self.job.guard, self.job.ctl)?)
+        };
         self.specs[i] = Some(Info {
             count: src.count,
             signature: src.signature.clone(),
@@ -509,6 +527,14 @@ fn export_documents(
         check_disk(cfg.dir, planned)?;
     }
     let n = groups.len();
+    // A reviewed split always has exactly one validated source. Pin its
+    // verified snapshot across outputs. Avoid re-reading, hashing, parsing and
+    // walking thousands of pages once for each short segment. Multi-source
+    // exports keep their existing one-source-at-a-time memory bound.
+    let parsed = (action == "segments" && !raster && n > 1 && planned > 0)
+        .then(|| docs.read(0)?.structure())
+        .transpose()?;
+    let index = parsed.as_ref().map(IndexedDocument::new);
     for (g, group) in groups.into_iter().enumerate() {
         job.step("准备输出", g, n)?;
         let unit = format!("group:{g}");
@@ -542,7 +568,9 @@ fn export_documents(
         let mut finished = 0;
         for (id, selection) in grouped(&group) {
             let src = docs.read(id)?;
-            if !raster {
+            if let Some(index) = &index {
+                builder.import_indexed(index, &selection, job.ctl)?;
+            } else if !raster {
                 builder.import(&src.structure()?, &selection, job.ctl)?;
             }
             if raster || cfg.ocr {
@@ -682,6 +710,8 @@ pub fn run(p: &Value, job: &Job<'_>) -> Result<Value> {
         return Err(error("文件快照无效，请重新载入"));
     }
     let mut docs = Sources {
+        single_scan: filekit_security::is_scan_source(action, files.len()),
+        snapshot: None,
         specs: vec![None; files.len()],
         paths: files,
         expected,

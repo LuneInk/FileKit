@@ -1,6 +1,6 @@
 # FileKit 原生迁移验收记录
 
-> 下文记录的是开发阶段 2.7.1 原生候选包的历史测试。对外发布的 2.7.1 仍为 Electron 版。当前 FileKit 原生正式版请参阅 [3.0.0 发布说明](https://github.com/LuneInk/file-toolbox/releases/tag/v3.0.0)。
+> 下文记录的是开发阶段 2.7.1 原生候选包的历史测试。对外发布的 2.7.1 仍为 Electron 版。当前 FileKit 原生正式版请参阅 [3.0.1 发布说明](https://github.com/LuneInk/file-toolbox/releases/tag/v3.0.1)。
 
 2026 年 12 月 30 日，本地 Windows x64 环境。使用 Rust 1.101、Node.js 26.15.1、Tauri 2 和 Vue 3。以下记录对应本次本地构建。[运行与修复指南](tauri-windows.md) · [原始测量值](benchmarks/2026-12-30-rust.json)
 

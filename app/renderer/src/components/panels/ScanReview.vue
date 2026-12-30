@@ -1,15 +1,15 @@
 <script setup lang="ts">
 import { computed, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, shallowRef, watch } from "vue";
-import type { OcrStatus, PdfSource, PdfToolResult, ScanMarkerEvidence, ScanSplitOptions } from "../../../../shared/api-types";
+import type { OcrStatus, PdfSource, PdfToolResult, ScanMarkerEvidence, ScanSplitOptions, ScanSuspectPage } from "../../../../shared/api-types";
 import type { WorkPage } from "../../pdf-workbench";
 import {
   markerBox, markerMode, markerPolicies, mergedBoundaries, mergeReview, pageRange,
-  regroupReview, restoreBoundary, restoreReview, segmentWarning, toggleReviewMarker,
+  regroupReview, restoreBoundary, restoreReview, reviewLengthHints, segmentWarning, toggleReviewMarker,
   type MarkerMode, type MarkerPolicy, type ReviewPlan,
 } from "../../scan-review";
 import { dialogState } from "../../composables/useAppDialog";
 import { useToast } from "../../composables/useToast";
-import { formatScanReport, type ScanReportInput, type ScanSegment } from "../../scan-results";
+import { formatScanReport, suspectLabels, type ScanReportInput, type ScanSegment } from "../../scan-results";
 import PdfPageGrid from "../common/PdfPageGrid.vue";
 import PdfResults from "../common/PdfResults.vue";
 import AppIcon from "../common/AppIcon.vue";
@@ -24,6 +24,7 @@ const props = withDefaults(defineProps<{
   initialMarkers: number[];
   initialSegments?: number[][];
   markerEvidence?: ScanMarkerEvidence[];
+  suspectPages?: ScanSuspectPage[];
   options: ScanSplitOptions;
   outputDir: string;
   prefix: string;
@@ -49,7 +50,9 @@ const emit = defineEmits<{
   outputSelected: [path: string];
 }>();
 
-const ALL = -1, MARKED = -2, GROUP_SIZE = 40;
+const ALL = -1, MARKED = -2, SUSPECT = -3, GROUP_SIZE = 40;
+const hints = computed(() => new Map((props.suspectPages || [])
+  .map(item => [item.page_index, suspectLabels[item.reason]] as const)));
 const policyLabels: Record<MarkerMode, string> = {
   first: "下一份开头", previous: "上一份末尾", exclude: "不输出标记页",
 };
@@ -64,6 +67,7 @@ const merged = computed(() => plan.value.merged.size
   ? mergedBoundaries(markers.value, segments.value, policy.value)
   : plan.value.merged);
 const focusSegment = ref(ALL);
+const lastHint = ref<number>();
 const past = shallowRef<{ plan: ReviewPlan; mode: MarkerMode; focus: number; anchor: number }[]>([]);
 const toast = useToast();
 const feedback = ref("");
@@ -73,6 +77,14 @@ const outcome = shallowRef<PdfToolResult | null>(null);
 const showResult = ref(false);
 watch(showResult, visible => emit("resultVisible", visible));
 const exported = computed(() => showResult.value && outcome.value && !outcome.value.cancelled && !outcome.value.errors.length);
+const autoWarnings = ref(true);
+const lengthHints = computed(() => reviewLengthHints(segments.value, props.options));
+const reviewLimits = computed(() => autoWarnings.value && lengthHints.value ? lengthHints.value : props.options);
+function lengthWarning(length: number) {
+  const warning = segmentWarning(length, reviewLimits.value);
+  if (!warning || !autoWarnings.value || !lengthHints.value) return warning;
+  return { ...warning, detail: `常见每份 ${lengthHints.value.typical} 页，请核对分隔标记` };
+}
 const exportReport = computed<ScanReportInput | null>(() => {
   const result = outcome.value;
   if (!result) return null;
@@ -85,7 +97,7 @@ const exportReport = computed<ScanReportInput | null>(() => {
   });
   const suspect: ScanSegment[] = [];
   segments.value.forEach((group, index) => {
-    const warning = segmentWarning(group.length, props.options);
+    const warning = lengthWarning(group.length);
     if (warning) suspect.push(toSegment(group, index, warning.label === "过短" ? "short" : "long"));
   });
   const completedCount = result.output_files.length;
@@ -105,6 +117,7 @@ const exportReport = computed<ScanReportInput | null>(() => {
     outputFiles: result.output_files,
     totalPages: props.total,
     markerPages: markers.value,
+    suspectPages: props.suspectPages,
     error: result.errors.join("；") || undefined,
     warnings,
     suspectSegments: suspect,
@@ -148,13 +161,13 @@ const segmentListPages = computed(() => Math.max(1, Math.ceil(segments.value.len
 const visibleSegments = computed(() => {
   const start = (segmentListPage.value - 1) * GROUP_SIZE;
   return segments.value.slice(start, start + GROUP_SIZE).map((group, offset) => ({
-    group, index: start + offset, warning: segmentWarning(group.length, props.options),
+    group, index: start + offset, warning: lengthWarning(group.length),
   }));
 });
 const suspectSegments = computed(() => {
   const indices: number[] = [];
   segments.value.forEach((group, index) => {
-    if (segmentWarning(group.length, props.options)) indices.push(index);
+    if (segmentWarning(group.length, reviewLimits.value)) indices.push(index);
   });
   return indices;
 });
@@ -173,6 +186,7 @@ const source = computed<PdfSource[]>(() => [{
 const pages = computed<WorkPage[]>(() => {
   const indices = focusSegment.value === ALL
     ? Array.from({ length: props.total }, (_, index) => index)
+    : focusSegment.value === SUSPECT ? [...hints.value.keys()]
     : focusSegment.value === MARKED ? markers.value : segments.value[focusSegment.value] || [];
   return indices.map(index => ({ uid: String(index), source: 0, index, rotation: 0 }));
 });
@@ -215,6 +229,10 @@ function markerAction(page: number) {
 }
 
 function selectView(index: number, anchor?: number) {
+  if (index === SUSPECT && anchor === undefined) anchor = lastHint.value;
+  if (focusSegment.value === SUSPECT && anchor !== undefined && hints.value.has(anchor)) {
+    lastHint.value = anchor;
+  }
   // Edits in the unfiltered view never change the visible pages.
   if (index === ALL && focusSegment.value === ALL && anchor !== undefined) return;
   focusSegment.value = index;
@@ -257,7 +275,7 @@ function commit(next: ReviewPlan, message: string, nextMode: MarkerMode, externa
 }
 
 function keepView(anchor: number) {
-  if (focusSegment.value === ALL) return;
+  if (focusSegment.value === ALL || focusSegment.value === SUSPECT) return;
   if (focusSegment.value === MARKED) {
     if (!markers.value.length) selectView(ALL, anchor);
     return;
@@ -290,6 +308,7 @@ function changePolicy(nextMode: MarkerMode, external = false) {
 watch(() => markerMode(props.options), nextMode => changePolicy(nextMode, true));
 
 function toggleMarker(page: number) {
+  if (focusSegment.value === SUSPECT) lastHint.value = page;
   const action = marked.value.has(page) ? "移除" : "添加";
   edit(toggleReviewMarker(plan.value, page, props.total, policy.value), page, `已${action}第 ${page + 1} 页的标记`);
 }
@@ -405,6 +424,18 @@ onBeforeUnmount(stop);
             标记页 {{ markers.length }}
           </button>
         </div>
+        <button v-if="hints.size" class="jump-issue suspect-filter" :aria-pressed="focusSegment === SUSPECT"
+          title="复核未解出的二维码、可疑印章及接近阈值的特征页" @click="selectView(SUSPECT)">
+          <AppIcon name="warning" :size="14" />
+          <span>疑似页 {{ hints.size }}</span>
+          <span>逐页复核</span>
+          <AppIcon name="chevron-right" :size="14" />
+        </button>
+        <label v-if="lengthHints" class="checkbox length-hint"
+          :title="`标出每份页数超出 ${lengthHints.min_segment_pages}–${lengthHints.max_segment_pages} 页的分段，仅供复核`">
+          <input v-model="autoWarnings" type="checkbox" aria-label="按常见页数提示异常分段" />
+          按常见 {{ lengthHints.typical }} 页提醒
+        </label>
         <button
           v-if="suspectSegments.length"
           class="jump-issue"
@@ -478,14 +509,20 @@ onBeforeUnmount(stop);
             :unavailable-sources="unavailable ? [0] : []"
           >
             <template #summary="{ count, loading }">
-              <strong class="view-label">{{ focusSegment === ALL ? "全部" : focusSegment === MARKED ? "标记" : `第 ${focusSegment + 1} 份` }} · {{ count }} 页</strong>
-              <span>{{ loading ? "生成预览中…" : "单击放大，使用 ← → 翻页" }}</span>
+              <strong class="view-label">{{ focusSegment === ALL ? "全部" : focusSegment === MARKED ? "标记" : focusSegment === SUSPECT ? "疑似" : `第 ${focusSegment + 1} 份` }} · {{ count }} 页</strong>
+              <span>{{ loading ? "生成预览中…" : focusSegment === SUSPECT ? "提示仅供复核，点击原因可查看前后页" : "单击放大，使用 ← → 翻页" }}</span>
               <label v-if="hasBoxes" class="checkbox box-toggle"><input type="checkbox" v-model="showBoxes" />显示识别框</label>
             </template>
             <template #overlay="{ page, enlarged }">
               <ScanHitOverlay v-if="showBoxes" :hits="evidence.get(page.index)" :enlarged="enlarged" />
             </template>
             <template #caption="{ page }">
+              <button v-if="hints.has(page.index) && focusSegment !== ALL"
+                type="button" class="page-hint" :aria-label="`在全文中查看第 ${page.index + 1} 页，${hints.get(page.index)}`"
+                title="在全文中查看前后页" @click="selectView(ALL, page.index)">
+                {{ hints.get(page.index) }} ↗
+              </button>
+              <span v-else-if="hints.has(page.index)" class="page-hint">{{ hints.get(page.index) }}</span>
               <div class="page-membership">
                 <span v-if="assignments.parts[page.index]" :class="{ 'part-start': assignments.positions[page.index] === 1 }">
                   第 {{ assignments.parts[page.index] }} 份{{ assignments.positions[page.index] === 1 ? " · 首页" : "" }}
@@ -521,6 +558,7 @@ onBeforeUnmount(stop);
               </button>
             </template>
             <template #dialog-action="{ page }">
+              <span v-if="hints.has(page.index)" class="dialog-reason">{{ hints.get(page.index) }}</span>
               <span v-if="marked.has(page.index)" class="dialog-reason">{{ reason(page.index) }}</span>
               <button
                 type="button"
@@ -677,6 +715,7 @@ h3 {
   box-shadow: var(--shadow-sm);
   font-weight: 600;
 }
+.length-hint { font-size: var(--font-sm); color: var(--color-text-secondary); margin: 4px 0; }
 .jump-issue, .review-context.warning {
   color: var(--color-warning-text);
   background: var(--color-warning-surface);
@@ -692,6 +731,17 @@ h3 {
 .jump-issue span:first-of-type {
   margin-right: auto;
 }
+.suspect-filter[aria-pressed="true"] {
+  border-color: var(--color-warning-text);
+  font-weight: 600;
+}
+.page-hint {
+  display: block;
+  margin: 5px auto 0;
+  font-size: 11px;
+  color: var(--color-warning-text);
+}
+button.page-hint:hover { text-decoration: underline; }
 .segment-list, .preview-viewport, .review-results-section {
   flex: 1;
   min-height: 0;

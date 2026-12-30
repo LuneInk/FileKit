@@ -9,17 +9,17 @@ FileKit 面向 Windows x64，提供 PDF 页面整理、扫描件分册、离线�
 
 > [!IMPORTANT]
 > **从 File Toolbox 2.x 升级到 FileKit 3.0**
-> 仓库已迁至 LuneInk。旧版点「检查更新」可能报错，请[手动下载新版](https://github.com/LuneInk/file-toolbox/releases/tag/v3.0.0)。先退出旧版并备份 `%APPDATA%\FileToolbox`，再运行新版。确认历史记录、方案和未完成任务正常后，再决定是否卸载旧版。请勿同时运行两个版本。
+> 仓库已迁至 LuneInk。旧版点「检查更新」可能报错，请[手动下载新版](https://github.com/LuneInk/file-toolbox/releases/tag/v3.0.1)。先退出旧版并备份 `%APPDATA%\FileToolbox`，再运行新版。确认历史记录、方案和未完成任务正常后，再决定是否卸载旧版。请勿同时运行两个版本。
 
-**[下载 FileKit 3.0.0](https://github.com/LuneInk/file-toolbox/releases/tag/v3.0.0)** · [全部版本](https://github.com/LuneInk/file-toolbox/releases) · [使用与开发](docs/tauri-windows.md) · [迁移验收](docs/native-migration.md) · [反馈问题](https://github.com/LuneInk/file-toolbox/issues)
+**[下载 FileKit 3.0.1](https://github.com/LuneInk/file-toolbox/releases/tag/v3.0.1)** · [全部版本](https://github.com/LuneInk/file-toolbox/releases) · [使用与开发](docs/tauri-windows.md) · [迁移验收](docs/native-migration.md) · [反馈问题](https://github.com/LuneInk/file-toolbox/issues)
 
 ## 选择 Windows x64 版本
 
 | 下载 | 适用场景 |
 | --- | --- |
-| [安装版](https://github.com/LuneInk/file-toolbox/releases/download/v3.0.0/FileKit-3.0.0-Tauri-x64-setup.exe) | 推荐日常使用，支持应用内下载更新。安装需要管理员权限，缺少 WebView2 时会尝试联网补装。 |
-| [单文件便携版](https://github.com/LuneInk/file-toolbox/releases/download/v3.0.0/FileKit-3.0.0-Tauri-x64-portable.exe) | 无需安装，双击运行。首次启动会校验并解压运行组件到当前账户的本地缓存。 |
-| [ZIP 版](https://github.com/LuneInk/file-toolbox/releases/download/v3.0.0/FileKit-3.0.0-Tauri-x64.zip) | 完整解压到新目录，双击 `file-toolbox-tauri.exe`。 |
+| [安装版](https://github.com/LuneInk/file-toolbox/releases/download/v3.0.1/FileKit-3.0.1-Tauri-x64-setup.exe) | 推荐日常使用，支持应用内下载更新。安装需要管理员权限，缺少 WebView2 时会尝试联网补装。 |
+| [单文件便携版](https://github.com/LuneInk/file-toolbox/releases/download/v3.0.1/FileKit-3.0.1-Tauri-x64-portable.exe) | 无需安装，双击运行。首次启动会校验并解压运行组件到当前账户的本地缓存。 |
+| [ZIP 版](https://github.com/LuneInk/file-toolbox/releases/download/v3.0.1/FileKit-3.0.1-Tauri-x64.zip) | 完整解压到新目录，双击 `file-toolbox-tauri.exe`。 |
 
 默认启动后自动检查正式版，只在发现新版时提醒。可在「设置 → 更新」关闭，也可随时手动检查。仅安装版支持在应用内下载，下载和安装均须手动确认。便携版和 ZIP 版会引导你打开发布页。
 
@@ -57,7 +57,7 @@ FileKit 面向 Windows x64，提供 PDF 页面整理、扫描件分册、离线�
 ### 批量重命名
 
 - 支持智能识别（PDF 优先元数据标题并回退正文首行、支持传统 8 位与 20 位数电发票号码/代码/日期）、查找替换、插入字符、删除/保留、自定义规则等重命名方式。
-- 支持实时预览新文件名，执行前可检查冲突、空名称和重复名称。
+- 可在「执行顺序」中前移、后移或移除规则。文件排序和规则变化后重新预览，执行前可检查冲突、空名称和重复名称。
 - 支持原地改名或输出为副本。撤销复制时会核对原件和副本，原件丢失或内容变化时保留副本。
 - 支持自然排序，处理中英文混排、数字序号等文件名更直观。
 
@@ -65,16 +65,16 @@ FileKit 面向 Windows x64，提供 PDF 页面整理、扫描件分册、离线�
 
 - 支持按页数、估算文件大小、页码范围、书签等方式拆分 PDF。
 - 支持指定输出目录，也可默认输出到源文件所在目录。
-- 支持拆分预览、进度反馈和统一输出命名处理。
+- 导入后自动生成预览。可核对每份的文件名和页码范围，拆分后可直接打开输出文件夹。
 - 输出文件会自动处理重名，避免覆盖已有文件或同批次产物冲突。
 
 ### PDF 扫描拆分
 
-- 支持二维码、印章、特征图像三类标记页识别方式。
+- 自动识别默认逐页查找红色印章或二维码，也可单用其中一种或按参考图匹配特征。单份扫描 PDF 支持至多 1 GiB、10,000 页，受可用内存限制。
 - 可用外部图像作参考，也可在原件任意一页直接框选印章或二维码的位置。只有启用参考特征时才显示特征点。
 - 支持二维码不解码内容，仅识别二维码区域作为拆分标记。
 - 支持命中后跳过指定页数、DPI 兜底重试和阶段耗时统计。
-- 支持扫描日志、命中统计、疑似异常分段提示和历史摘要记录。
+- 复核页可单看未解出的二维码、接近判定阈值的印章和特征页，点击原因能定位到原文。疑似页提示本身不会改变分段。淡章、破损印章和模糊二维码仍建议人工复核。
 - 自动模式可选择参与的检测器。特征匹配默认执行数量、比例、覆盖范围和几何校验。
 - 可单页测试并查看命中位置；任意页数均可快速扫描前 N 页并一键复制完整扫描报告，覆盖全文的有效试扫可直接复核。
 - 在复核页切换标记页归属、补标或移除标记、合并和撤销。目录、前缀和 OCR 在导出前统一确认。[操作步骤](docs/tauri-windows.md#扫描拆分)
@@ -82,7 +82,7 @@ FileKit 面向 Windows x64，提供 PDF 页面整理、扫描件分册、离线�
 - 复核输出可选结构优化与中英文 OCR。切换源文件或识别参数后需要重新扫描，避免使用过期结果。
 - DPI 兜底次数可设置为 0–2 次（自动模式最多 1 次），仅对二维码候选或已读到二维码但关键词未匹配的页面重试。增强图按需生成。
 - 写入失败会保留并列出已生成文件、失败分段和待处理分段。扫描与写入分别显示进度。
-- 参考预览在后台执行，连续调整参数时只处理最新的待处理请求。单线程扫描可切换到多线程处理，最多使用 8 个线程，支持 OpenCL 灰度转换与印章形态学处理。没有可用设备时回退到 CPU。
+- 提供智能、节能、高性能、自定义四种扫描模式。最多使用 8 个识别线程，支持 OpenCL 灰度转换与印章形态学处理。没有可用设备时回退到 CPU。[千页扫描实测与复现方法](docs/scan-performance.md)
 
 ### 历史日志与设置
 

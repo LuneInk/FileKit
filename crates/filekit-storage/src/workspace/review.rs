@@ -1,7 +1,7 @@
 //! A restored review may merge adjacent segments. It must never silently drop,
 //! reorder, duplicate or reinsert pages that the user chose to exclude.
 use super::{check_integer, validate_settings, DesktopError, WorkspaceSource, OPTION_KEYS};
-use filekit_core::scan_types::{review_pages, MarkerEvidence};
+use filekit_core::scan_types::{read_suspects, review_pages, MarkerEvidence, SuspectPage};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::HashSet;
@@ -20,6 +20,12 @@ pub struct WorkspaceReview {
         skip_serializing_if = "Vec::is_empty"
     )]
     marker_evidence: Vec<MarkerEvidence>,
+    #[serde(
+        default,
+        rename = "suspectPages",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    suspect_pages: Vec<SuspectPage>,
 }
 
 fn invalid() -> DesktopError {
@@ -113,6 +119,7 @@ pub(super) fn validate(
         options,
         expanded: raw["expanded"].as_bool() != Some(false),
         marker_evidence: evidence(raw.get("markerEvidence"), total)?,
+        suspect_pages: read_suspects(&raw["suspectPages"], 0..total).ok_or_else(invalid)?,
     })
 }
 
@@ -129,6 +136,24 @@ mod tests {
             "options":{"exclude_marker_page":true,"auto_match":"all","roi_strict":true,"min_segment_pages":2,"max_segment_pages":10},
             "markerEvidence":[{"page_index":0,"hits":[{"kind":"qrcode","bbox":[0.1,0.2,0.2,0.4],"text":"do not store"}]}]})
     }
+    #[test]
+    fn review_hints_allow_markers_and_non_markers_without_payloads() {
+        let mut data = review();
+        let hint = json!({"page_index":1,"reason":"qr_undecoded"});
+        data["suspectPages"] = json!([hint, {"page_index":2,"reason":"stamp_borderline"}]);
+        let encoded = serde_json::to_value(validate(&data, &[doc()]).unwrap()).unwrap();
+        assert_eq!(encoded["suspectPages"], data["suspectPages"]);
+        for invalid in [
+            json!([hint, hint]),
+            json!([{"page_index":1, "reason":"qr_undecoded","text":"private"}]),
+            json!([{"page_index":5, "reason":"feature_borderline"}]),
+            json!([{"page_index":1, "reason":"unknown"}]),
+        ] {
+            data["suspectPages"] = invalid;
+            assert!(validate(&data, &[doc()]).is_err());
+        }
+    }
+
     #[test]
     fn evidence_survives_roundtrip_without_decoded_text() {
         let mut data = review();

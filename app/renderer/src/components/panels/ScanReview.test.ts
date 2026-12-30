@@ -83,11 +83,77 @@ function review(extra: Partial<Props> = {}) {
 }
 
 describe("scan review", () => {
+  it("returns to the same hints batch after navigating into a long original", async () => {
+    const { wrapper, last } = review({
+      total: 3000,
+      initialMarkers: Array.from({ length: 750 }, (_, i) => i * 4),
+      suspectPages: Array.from({ length: 30 }, (_, i) => ({ page_index: 100 * i + 1, reason: "stamp_weak" })),
+    });
+    await flushPromises();
+    const filter = wrapper.get(".suspect-filter");
+    const batch = wrapper.get<HTMLInputElement>("input[aria-label='页面组']");
+    await filter.trigger("click");
+    await batch.setValue("3");
+    await flushPromises();
+    await wrapper.get("button[aria-label^='在全文中查看第 2802 页']").trigger("click");
+    await flushPromises();
+    expect(wrapper.find("[data-review-page='2801']").exists()).toBe(true);
+    expect(batch.element.value).toBe("234");
+    await filter.trigger("click");
+    await flushPromises();
+    expect(batch.element.value).toBe("3");
+    expect(wrapper.find("[data-review-page='2801']").exists()).toBe(true);
+    expect(last()).toBeUndefined();
+  });
+
+  it("shows near misses and marginal hits, keeping hints stable across edits and undo", async () => {
+    const { wrapper, last } = review({ suspectPages: [
+      { page_index: 1, reason: "qr_undecoded" },
+      { page_index: 2, reason: "stamp_borderline" },
+      { page_index: 5, reason: "feature_borderline" },
+    ] });
+    await flushPromises();
+    const filter = wrapper.get(".suspect-filter");
+    expect(filter.text()).toContain("疑似页 3");
+    await filter.trigger("click");
+    const visible = () => wrapper.findAll("[data-review-page]").map(b => b.attributes("data-review-page"));
+    expect(visible()).toEqual(["1", "2", "5"]);
+    expect(wrapper.findAll(".page-hint").map(b => b.text())).toEqual([
+      "二维码未解出 ↗", "印章接近阈值 ↗", "特征接近阈值 ↗",
+    ]);
+    expect(last()).toBeUndefined();
+    await wrapper.get("[data-review-page='1']").trigger("click");
+    expect(last()).toMatchObject({ markers: [0, 1, 2, 4] });
+    await wrapper.get("[data-review-page='2']").trigger("click");
+    expect(last()).toMatchObject({ markers: [0, 1, 4] });
+    await wrapper.get("button[title='撤销修改 (Ctrl+Z)']").trigger("click");
+    expect(last()).toMatchObject({ markers: [0, 1, 2, 4] });
+    expect(visible()).toEqual(["1", "2", "5"]);
+    expect(filter.attributes("aria-pressed")).toBe("true");
+    await wrapper.get("button.page-hint").trigger("click");
+    expect(filter.attributes("aria-pressed")).toBe("false");
+    expect(visible()).toHaveLength(6);
+  });
+
+  it("jumps across groups to an outlier and can disable automatic hints without changing the plan", async () => {
+    const markers = Array.from({ length: 60 }, (_, i) => i * 4);
+    const { wrapper, last } = review({ total: 248, initialMarkers: markers });
+    await flushPromises();
+    expect(wrapper.get(".jump-issue").text()).toContain("1 份页数异常");
+    await wrapper.get(".jump-issue").trigger("click");
+    await flushPromises();
+    expect(wrapper.get(".segment-item.active").text()).toContain("第 237–248 页");
+    await wrapper.get('input[aria-label="按常见页数提示异常分段"]').setValue(false);
+    expect(wrapper.find(".jump-issue").exists()).toBe(false);
+    expect(last()).toBeUndefined();
+  });
+
   it("keeps the real rule form, review, workspace snapshot and export in sync after restoring a job", async () => {
     const { exports } = runtime({
       version: 1, pages: [], settings: { options: { detection_mode: "stamp" } },
       sources: [{ path: "C:/paper.pdf", signature: "doc-hash", name: "paper.pdf", page_count: 6, kind: "pdf", size: 100, role: "document" }],
-      review: { source: 0, total: 6, expanded: true, markers: [0, 2, 4], segments: [[0, 1, 2, 3], [4, 5]], options: {} },
+      review: { source: 0, total: 6, expanded: true, markers: [0, 2, 4], segments: [[0, 1, 2, 3], [4, 5]], options: {},
+        suspectPages: [{ page_index: 3, reason: "qr_undecoded" }] },
     });
     const panel = mount(ScanSplitPanel, { attachTo: document.body });
     disposers.push(() => panel.unmount());
@@ -95,6 +161,8 @@ describe("scan review", () => {
     const child = panel.getComponent(ScanReview);
     const snapshot = () => (panel.vm as unknown as { snapshotScanWorkspace(): WorkspaceState }).snapshotScanWorkspace();
     await child.get("#scan-prefix").setValue("存档");
+    expect(child.get(".suspect-filter").text()).toContain("疑似页 1");
+    expect(snapshot().review?.suspectPages).toEqual([{ page_index: 3, reason: "qr_undecoded" }]);
     await child.findAll(".policy-switch button")[2].trigger("click");
     const excluded = { marker_as_first_page: false, exclude_marker_page: true };
     expect(snapshot()).toMatchObject({

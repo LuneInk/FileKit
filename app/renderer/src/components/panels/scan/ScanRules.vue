@@ -3,7 +3,7 @@ import { computed } from "vue";
 import AppSelect from "../../common/AppSelect.vue";
 import ScanNumber from "./ScanNumber.vue";
 import type { ScanDetectionMode } from "../../../env";
-import { detectors, featurePresets, modeNames, recommendedDpi, type FeaturePreset, type ScanForm } from "./scan-options";
+import { detectors, featurePresets, modeNames, performanceModes, recommendedDpi, type FeaturePreset, type ScanForm } from "./scan-options";
 
 const o = defineModel<ScanForm>({ required: true });
 const useMaximum = defineModel<boolean>("useMaximum", { required: true });
@@ -14,6 +14,12 @@ const props = defineProps<{
 const emit = defineEmits<{ reference: []; draw: [] }>();
 const modes: ScanDetectionMode[] = ["auto", "stamp", "qrcode", "feature"];
 const d = computed(() => detectors(o.value));
+const performanceHints = {
+  smart: "按页数和可用内存安排并发。长文档有大面积红色区域时尝试 OpenCL。",
+  eco: "使用 1 个识别线程，逐页处理，适合同时做其他工作。",
+  performance: "最多使用 8 个识别线程。批量扫描时，大范围印章运算可使用 OpenCL。",
+  custom: "自行选择多线程和 OpenCL。显卡不可用时自动改用 CPU。",
+};
 const presets = [
   { label: "自定义", value: "" },
   { label: "均衡", value: "balanced" },
@@ -68,7 +74,8 @@ const recognitionHint = computed(() => {
     return "关键词只筛选二维码，其他标记仍可单独触发拆分。";
   }
   if (conditions.length > 1 && d.value.all) return "仅标记同时包含" + conditions.join("和") + "的页面。";
-  return "找到" + conditions.join("或") + "即标记。" + (absent ? "未添加参考，暂不检查特征。" : "");
+  return "找到" + conditions.join("或") + "即标记。" + (absent ? "未添加参考，暂不检查特征。" :
+    o.value.qrcode_skip_pages === 0 && d.value.qr && d.value.stamp ? "逐页检查，适合每份页数不固定的文档。" : "");
 });
 const skip = computed({
   get: () => o.value.qrcode_skip_pages > 0,
@@ -148,7 +155,9 @@ function onRegionChange(event: Event) {
       </div>
     </section>
     <details v-if="d.qr" class="advanced" :open="o.detection_mode === 'qrcode'">
-      <summary>二维码设置 <span>{{ o.qrcode_no_decode ? '仅查找位置' : o.qrcode_text_contains.trim() ? '已设置关键词' : '解码全部内容' }}</span></summary>
+      <summary>二维码设置 <span>{{ o.qrcode_precheck ? '定位预检' : '深度查找' }} · {{ o.qrcode_no_decode ? '仅查找位置' : o.qrcode_text_contains.trim() ? '已设置关键词' : '解码' }}</span></summary>
+      <label class="checkbox check-row"><input v-model="o.qrcode_precheck" type="checkbox" />先定位二维码，再识别</label>
+      <p class="hint">{{ o.qrcode_precheck ? "每页检查定位图案，普通正文省去多轮识别。二维码很小、模糊或残缺时可关闭。" : "逐页深度查找，适合难辨的二维码。长文档耗时会增加。" }}</p>
       <div v-if="o.detection_mode === 'auto'" class="qr-filter">
         <label for="scan-qr-text">内容筛选</label>
         <input id="scan-qr-text" v-model="o.qrcode_text_contains" class="input" maxlength="200" :disabled="o.qrcode_no_decode"
@@ -204,7 +213,16 @@ function onRegionChange(event: Event) {
       <p class="hint">只在复核时提示异常分段，保留原有页序和分段。</p>
     </details>
     <details class="advanced performance-options">
-      <summary>分辨率与性能选项 <span>{{ o.dpi }} DPI{{ o.enable_multithread ? ' · 多线程' : '' }}{{ o.enable_gpu ? ' · OpenCL' : '' }}</span></summary>
+      <summary>分辨率与性能选项 <span>{{ o.dpi }} DPI · {{ performanceModes[o.performance_mode] }}</span></summary>
+      <div class="choices performance-modes" role="group" aria-label="性能模式">
+        <button v-for="(label, mode) in performanceModes" :key="mode" type="button"
+          :aria-pressed="o.performance_mode === mode" @click="o.performance_mode = mode">{{ label }}</button>
+      </div>
+      <p class="hint">{{ performanceHints[o.performance_mode] }}</p>
+      <div v-if="o.performance_mode === 'custom'" class="check-row">
+        <label class="checkbox"><input v-model="o.enable_multithread" type="checkbox" />多线程处理</label>
+        <label class="checkbox"><input v-model="o.enable_gpu" type="checkbox" />OpenCL 加速</label>
+      </div>
       <div class="setting">
         <label for="scan-dpi">分辨率 (DPI)</label>
         <div class="quantity">
@@ -212,12 +230,7 @@ function onRegionChange(event: Event) {
           <button v-for="dpi in [180, 200, 220, 300]" :key="dpi" class="dpi" type="button" :aria-pressed="o.dpi === dpi" @click="o.dpi = dpi">{{ dpi }}</button>
         </div>
       </div>
-      <p class="hint">当前方式建议 {{ recommendedDpi[o.detection_mode] }} DPI。分辨率越高，内存占用越大。</p>
-      <div class="check-row">
-        <label class="checkbox"><input v-model="o.enable_multithread" type="checkbox" />多线程处理</label>
-        <label class="checkbox"><input v-model="o.enable_gpu" type="checkbox" />OpenCL 加速</label>
-      </div>
-      <p class="hint">最多使用 8 个线程。OpenCL 不可用时自动使用 CPU。</p>
+      <p class="hint">当前方式建议 {{ recommendedDpi[o.detection_mode] }} DPI。仅影响识别速度与小码清晰度，不影响导出 PDF 画质。</p>
     </details>
   </fieldset>
 </template>
@@ -267,11 +280,42 @@ function onRegionChange(event: Event) {
 .roi-options .checkbox { white-space: nowrap; }
 .marker-rule { border-top: 1px solid var(--color-border); padding: 13px 0; margin-top: 12px; }
 .placement { grid-template-columns: repeat(3, minmax(0,1fr)); }
+.performance-modes { grid-template-columns: repeat(4, minmax(0,1fr)); }
 .placement button { min-height: 48px; }
 .advanced { border-top: 1px solid var(--color-border); }
-.advanced summary { padding: 10px 1px; font-weight: 500; cursor: pointer; }
-.advanced summary span { float: right; }
+.advanced summary {
+  list-style: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 2px;
+  font-weight: 500;
+  cursor: pointer;
+  user-select: none;
+}
+.advanced summary::-webkit-details-marker { display: none; }
+.advanced summary::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  flex-shrink: 0;
+  border-right: 1.6px solid var(--color-gray-500);
+  border-bottom: 1.6px solid var(--color-gray-500);
+  transform: translateX(-1px) rotate(-45deg);
+  transition: transform var(--transition-fast), border-color var(--transition-fast);
+}
+.advanced[open] > summary::before {
+  transform: translateY(-1px) rotate(45deg);
+}
+.advanced summary span {
+  margin-left: auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .advanced summary:hover { color: var(--color-primary); }
+.advanced summary:hover::before { border-color: var(--color-primary); }
 .advanced[open] { padding-bottom: 5px; }
 .setting { min-height: 40px; }
 .setting > .app-select { width: 148px; }

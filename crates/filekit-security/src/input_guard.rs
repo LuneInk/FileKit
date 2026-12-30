@@ -112,6 +112,39 @@ impl InputGuard {
 
     /// Read full file bytes with pre-read size bound and post-read TOCTOU verification.
     pub fn read_input_bytes(&self, path: &str, max_bytes: u64) -> Result<Vec<u8>, DesktopError> {
+        self.read_input_chunks(path, max_bytes, |_| Ok(()))
+    }
+
+    /// Process each bounded chunk while the same verified handle remains open.
+    /// Allows cancellation and hashing without a second walk over a large PDF.
+    pub fn read_input_chunks(
+        &self,
+        path: &str,
+        max_bytes: u64,
+        consume: impl FnMut(&[u8]) -> Result<(), DesktopError>,
+    ) -> Result<Vec<u8>, DesktopError> {
+        self.input_chunks(path, max_bytes, true, consume)
+    }
+
+    /// Hash-only checks have the same identity and change checks as a full
+    /// read, but can reuse one buffer even for a gigabyte-sized reference.
+    pub fn visit_input_chunks(
+        &self,
+        path: &str,
+        max_bytes: u64,
+        consume: impl FnMut(&[u8]) -> Result<(), DesktopError>,
+    ) -> Result<(), DesktopError> {
+        self.input_chunks(path, max_bytes, false, consume).map(drop)
+    }
+
+    fn input_chunks(
+        &self,
+        path: &str,
+        max_bytes: u64,
+        retain: bool,
+        mut consume: impl FnMut(&[u8]) -> Result<(), DesktopError>,
+    ) -> Result<Vec<u8>, DesktopError> {
+        const CHUNK: usize = 4 * 1024 * 1024;
         let mut file = self.open_input(path, false)?;
         let before = capture_handle_stat(&file)?;
         if before.0 > max_bytes {
@@ -120,19 +153,43 @@ impl InputGuard {
                 "输入文件超过允许的大小上限",
             ));
         }
-        let mut buf = Vec::with_capacity((before.0 as usize).min(64 * 1024 * 1024));
-        let mut limited = (&mut file).take(max_bytes.saturating_add(1));
-        limited
-            .read_to_end(&mut buf)
-            .map_err(|e| DesktopError::new("IO_ERROR", e.to_string()))?;
+        if retain && before.0 > crate::MAX_INPUT_PDF_FILE_SIZE {
+            filekit_core::budget::check_memory(before.0 + 128 * filekit_core::budget::MIB, None)?;
+        }
+        let size = usize::try_from(before.0)
+            .ok()
+            .and_then(|n| n.checked_add(1))
+            .ok_or_else(|| DesktopError::new("FILE_TOO_LARGE", "文件过大"))?;
+        let mut buf = Vec::new();
+        buf.try_reserve_exact(if retain { size } else { size.min(CHUNK) })
+            .map_err(|_| {
+                DesktopError::new("MEMORY_BUDGET_EXCEEDED", "可用内存不足，无法载入文件")
+            })?;
+        let mut total = 0;
+        while total < size {
+            if !retain {
+                buf.clear();
+            }
+            let start = buf.len();
+            let chunk = (size - total).min(CHUNK);
+            let read = (&mut file)
+                .take(chunk as u64)
+                .read_to_end(&mut buf)
+                .map_err(|e| DesktopError::new("IO_ERROR", e.to_string()))?;
+            total += read;
+            consume(&buf[start..])?;
+            if read < chunk {
+                break;
+            }
+        }
         let after = capture_handle_stat(&file)?;
-        if (buf.len() as u64) > max_bytes {
+        if (total as u64) > max_bytes {
             return Err(DesktopError::new(
                 "FILE_TOO_LARGE",
                 "输入文件超过允许的大小上限",
             ));
         }
-        if (buf.len() as u64) != before.0 || after != before {
+        if (total as u64) != before.0 || after != before {
             return Err(DesktopError::new(
                 "INPUT_CHANGED",
                 "输入文件已发生变化，请重新选择后重试",
@@ -199,4 +256,43 @@ fn verify_open_handle_identity(
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn streaming_checks_cover_every_chunk_and_stop_on_change_or_cancellation() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("large.pdf");
+        let path = file.to_str().unwrap();
+        let size = 4 * 1024 * 1024 + 137;
+        File::create(path).unwrap().set_len(size).unwrap();
+        let guard = InputGuard::unguarded();
+        let mut seen = vec![];
+        guard
+            .visit_input_chunks(path, size, |bytes| {
+                seen.push(bytes.len());
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(seen, [4 * 1024 * 1024, 137]);
+        assert_eq!(
+            guard.read_input_bytes(path, size).unwrap().len(),
+            size as usize
+        );
+        assert!(guard
+            .visit_input_chunks(path, size - 1, |_| panic!("too large"))
+            .is_err());
+        assert!(guard
+            .visit_input_chunks(path, size, |_| Err(DesktopError::cancelled()))
+            .unwrap_err()
+            .is_cancelled());
+        let changed = guard.visit_input_chunks(path, size, |_| {
+            File::options().write(true).open(path)?.set_len(1)?;
+            Ok(())
+        });
+        assert_eq!(changed.unwrap_err().code, "INPUT_CHANGED");
+    }
 }

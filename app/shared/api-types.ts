@@ -129,6 +129,10 @@ export type ScanMarkerHit = {
   bbox?: [number, number, number, number];
 };
 export type ScanMarkerEvidence = { page_index: number; hits: ScanMarkerHit[] };
+export type ScanSuspectPage = {
+  page_index: number;
+  reason: "qr_undecoded" | "stamp_borderline" | "stamp_weak" | "stamp_frame" | "feature_borderline";
+};
 
 export type ScanSplitOptions = {
   detection_mode?: ScanDetectionMode;
@@ -146,12 +150,14 @@ export type ScanSplitOptions = {
   reference_page_index?: number;
   qrcode_text_contains?: string;
   qrcode_no_decode?: boolean;
+  qrcode_precheck?: boolean;
   qrcode_skip_pages?: number;
   use_roi?: boolean;
   qrcode_use_roi?: boolean;
   qrcode_max_attempts?: number;
   min_segment_pages?: number;
   max_segment_pages?: number;
+  performance_mode?: "smart" | "eco" | "performance" | "custom";
   enable_multithread?: boolean;
   enable_gpu?: boolean;
   auto_detect_stamp?: boolean;
@@ -168,6 +174,8 @@ export type EngineNotificationParams = {
   phase?: string;
   current?: number;
   total?: number;
+  saved_markers?: number;
+  eta_seconds?: number;
   file?: string;
   message?: string;
   queued?: boolean;
@@ -237,7 +245,7 @@ export interface EngineAPI {
     undo: (undoToken: string) => Promise<UndoResult>;
   };
   pdfSplit: {
-    validate: (pdfPath: string) => Promise<{ valid: boolean; message: string; page_count: number | null; signature?: string }>;
+    validate: (pdfPath: string, scanSource?: boolean) => Promise<{ valid: boolean; message: string; page_count: number | null; signature?: string }>;
     preview: (pdfPath: string, config: PdfSplitConfig) => Promise<PdfSplitPlan>;
     previewMany: (pdfPaths: string[], config: PdfSplitConfig) => Promise<PdfSplitPreviewMany>;
     executeAsync: (pdfPaths: string[], config: PdfSplitConfig, taskId?: string) => Promise<TaskReceipt>;

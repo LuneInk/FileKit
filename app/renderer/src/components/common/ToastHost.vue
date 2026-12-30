@@ -38,8 +38,11 @@ const toast = useToast();
 <style scoped>
 .toast-host {
   position: fixed;
-  top: 42px;
-  right: 16px;
+  /* Keep the right-hand tabs, reorder controls and primary actions reachable. */
+  top: 12px;
+  left: 50%;
+  transform: translateX(-50%);
+  align-items: center;
   z-index: 3000;
   display: flex;
   flex-direction: column;
@@ -102,8 +105,8 @@ const toast = useToast();
 
 .toast-enter-active { transition: opacity 150ms ease, transform 180ms var(--motion-out); }
 .toast-leave-active { transition: opacity 120ms ease, transform 120ms ease-in; }
-.toast-enter-from { opacity: 0; transform: translateX(14px); }
-.toast-leave-to { opacity: 0; transform: translateX(10px); }
+.toast-enter-from { opacity: 0; transform: translateY(-8px); }
+.toast-leave-to { opacity: 0; transform: translateY(-6px); }
 .toast-move { transition: transform 160ms var(--motion-out); }
 </style>
 

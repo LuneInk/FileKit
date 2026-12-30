@@ -60,7 +60,7 @@ async function fixture(options: { saved?: WorkspaceState; validate?: () => Promi
     submit: (action: string) => Promise<void>; activityTab: string; probePageIndex: number;
     referenceImage: string; roiDialogOpen: boolean; pendingRoi: number[] | null;
   };
-  return { button, vm, choose, validate, notify, probePage, scanOnly, cancelTask, run, ocrStatus };
+  return { button, vm, choose, validate, notify, probePage, scanOnly, cancelTask, run, ocrStatus, listeners };
 }
 
 afterEach(() => {
@@ -70,6 +70,32 @@ afterEach(() => {
 });
 
 describe("scan workflow", () => {
+  it("passes the large-scan grant, shows progress and preserves review when only scheduling changes", async () => {
+    const f = await fixture();
+    await f.choose();
+    expect(f.validate).toHaveBeenCalledWith(documentPath, true);
+    await f.vm.submit("scan_review");
+    const req = f.scanOnly.mock.calls[0][0];
+    expect(req.options).toMatchObject({ performance_mode: "smart", qrcode_precheck: true, qrcode_skip_pages: 0 });
+    for (const listener of f.listeners) listener({
+      method: "task.progress",
+      params: { task_id: req.taskId, phase: "scanning", current: 4, total: 6, saved_markers: 2, eta_seconds: 7 },
+    });
+    await nextTick();
+    expect(wrapper.text()).toContain("已记录 2 个标记 · 预计还需 7 秒");
+    f.notify(req.taskId!, { total_pages: 6, marker_pages: markers, marker_evidence: evidence, file_signature: valid.signature, ocr: support });
+    await nextTick();
+    const review = f.vm.review;
+    expect(review).toBeTruthy();
+    f.vm.opts.performance_mode = "custom";
+    f.vm.opts.enable_gpu = f.vm.opts.enable_multithread = true;
+    await nextTick();
+    expect(f.vm.review).toBe(review);
+    f.vm.opts.qrcode_precheck = false;
+    await nextTick();
+    expect(f.vm.review).toBeNull();
+  });
+
   it("blocks invalid PDFs, ignores stale validation and gives the preview and scan the same signature", async () => {
     let first = true, resolveOld!: (value: typeof valid) => void;
     const old = new Promise<typeof valid>(resolve => { resolveOld = resolve; });

@@ -164,10 +164,10 @@ export function createTauriBridge(deps: {
         engineCall<UndoResult>("rename.undo", { undo_token: undoToken }),
     },
     pdfSplit: {
-      validate: (pdfPath: string) =>
+      validate: (pdfPath: string, scanSource = false) =>
         engineCall<{ valid: boolean; message: string; page_count: number | null; signature?: string }>(
           "pdf_split.validate",
-          { pdf_path: pdfPath },
+          { pdf_path: pdfPath, ...(scanSource ? { scan_source: true } : {}) },
         ),
       preview: (pdfPath: string, config: PdfSplitConfig) =>
         engineCall<PdfSplitPlan>("pdf_split.preview", { pdf_path: pdfPath, config }),

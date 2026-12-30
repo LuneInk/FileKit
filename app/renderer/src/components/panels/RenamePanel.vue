@@ -207,6 +207,8 @@ const numberError = computed(() => {
   return Number(rule.digits) > 255 ? "编号位数不能超过 255。" : "";
 });
 
+const customRuleOrder = ref<RenameRule["type"][]>([]);
+
 const currentRules = computed(() => {
   const base = customTabRules.value.filter(rule => rule.type === "uniform_name" && isEffectiveRule(rule));
   const number = sharedInsertNumberRule.value;
@@ -214,7 +216,7 @@ const currentRules = computed(() => {
   const numberLast = base.length > 0 || smartTabRules.value.some(
     rule => rule.type === "smart_recognize" && rule.position === "覆盖原名" && isEffectiveRule(rule),
   );
-  return [
+  const natural = [
     ...base,
     ...insertTabRules.value.filter((rule) => rule.type !== "insert_number"),
     ...(!numberLast && number ? [number] : []),
@@ -224,10 +226,30 @@ const currentRules = computed(() => {
     ...customTabRules.value.filter(rule => rule.type !== "insert_number" && rule.type !== "uniform_name"),
     ...(numberLast && number ? [number] : []),
   ].filter(isEffectiveRule);
+  if (!customRuleOrder.value.length) return natural;
+  // Keep newly enabled rules in their natural slots (e.g. a new base name first).
+  // Only reorder the rules the user actually moved.
+  const byType = new Map(natural.map(rule => [rule.type, rule]));
+  const ordered = customRuleOrder.value.flatMap(type => byType.get(type) ?? []);
+  const ranked = new Set(customRuleOrder.value);
+  let next = 0;
+  return natural.map(rule => ranked.has(rule.type) ? ordered[next++] : rule);
 });
+
+function moveRule(type: RenameRule["type"], delta: -1 | 1) {
+  if (executing.value) return;
+  const order = currentRules.value.map((rule) => rule.type);
+  const index = order.indexOf(type);
+  const target = index + delta;
+  if (index < 0 || target < 0 || target >= order.length) return;
+  const next = [...order];
+  [next[index], next[target]] = [next[target], next[index]];
+  customRuleOrder.value = next;
+}
 
 function removeRule(type: RenameRule["type"]) {
   if (executing.value) return;
+  customRuleOrder.value = customRuleOrder.value.filter((item) => item !== type);
   for (const rules of [insertTabRules, replaceTabRules, deleteTabRules, smartTabRules, customTabRules]) {
     if (rules.value.some(rule => rule.type === type)) rules.value = rules.value.filter(rule => rule.type !== type);
   }
@@ -455,7 +477,9 @@ const nameConflict = computed(() => {
 });
 
 watch(
-  [files, insertTabRules, replaceTabRules, deleteTabRules, smartTabRules, customTabRules, selected, activeTab, sortDir, sortMode],
+  // Track the exact inputs sent to the engine, including rule reordering and
+  // size-based sorting after asynchronous file metadata arrives.
+  [targetFiles, currentRules],
   () => {
     if (executing.value) return;
     if (summary.value) dismissActionToast();
@@ -469,6 +493,8 @@ watch(outputDir, () => { summary.value = null; actionError.value = ""; });
 
 function schedulePreview() {
   previewToken.value++;
+  previews.value = [];
+  previewError.value = "";
   if (previewTimer.value !== null) window.clearTimeout(previewTimer.value);
   previewTimer.value = window.setTimeout(() => {
     previewTimer.value = null;
@@ -477,6 +503,8 @@ function schedulePreview() {
 }
 
 async function doPreview() {
+  if (previewTimer.value !== null) window.clearTimeout(previewTimer.value);
+  previewTimer.value = null;
   previewError.value = "";
   if ((executing.value && pendingAction.value !== "confirm") || numberError.value || !bridgeFiles.value.length || !window.engine || !bridgeRules.value.length) {
     previewToken.value++;
@@ -489,6 +517,9 @@ async function doPreview() {
   try {
     const result = await window.engine.rename.preview(filesSnapshot, rulesSnapshot);
     if (token === previewToken.value) {
+      if (result.length !== filesSnapshot.length || result.some((row, index) => row.old !== filesSnapshot[index])) {
+        throw new Error("预览结果与当前选择不一致，请重新预览。");
+      }
       previews.value = result;
       displayedPreview.value = token;
     }
@@ -524,6 +555,7 @@ const renameBannerMessage = computed(() => {
   if (summary.value) return summaryMessage.value;
   if (!files.value.length) return "添加文件后选择规则，左侧实时查看原文件名与新文件名预览。";
   if (!currentRules.value.length) return `已添加 ${files.value.length} 个文件，选择或填写规则后开始生成预览。`;
+  if (targetFiles.value.length && displayedPreview.value !== previewToken.value) return "正在更新文件名预览…";
   if (previews.value.length) return `实时预览已更新：已选择 ${targetFiles.value.length} / ${files.value.length} 个文件。`;
   return `已选择 ${targetFiles.value.length} / ${files.value.length} 个文件，规则准备就绪。`;
 });
@@ -645,10 +677,7 @@ function remapFiles(moved: Map<string, string>, removed = new Set<string>()) {
 }
 
 async function previewAfterAction() {
-  // Apply the selection/path watchers before replacing their pending preview.
   await nextTick();
-  if (previewTimer.value !== null) window.clearTimeout(previewTimer.value);
-  previewTimer.value = null;
   await doPreview();
 }
 
@@ -706,7 +735,7 @@ const indeterminate = computed(
 const counterText = computed(() => `${selected.value.size}/${files.value.length}`);
 
 const canRun = computed(() => targetFiles.value.length > 0 && currentRules.value.length > 0 &&
-  !executing.value && !numberError.value && !nameConflict.value);
+  displayedPreview.value === previewToken.value && !executing.value && !previewError.value && !numberError.value && !nameConflict.value);
 const canUndo = computed(
   () => !executing.value && Boolean(undoToken.value) && lastOperations.value.some((o) => o.success),
 );
@@ -827,7 +856,7 @@ const renameTableRef = ref<HTMLTableElement | null>(null);
 
 const colCheckMinWidth = 190;
 const colNameMinWidth = 220;
-const colOpsWidth = 52;
+const colOpsWidth = 70;
 
 function startColResize(e: MouseEvent) {
   e.preventDefault();
@@ -868,12 +897,13 @@ function onColUp() {
       <!-- 左：文件名表格 -->
       <fieldset class="files-section glass-card section-card" :disabled="executing">
         <div class="toolbar section-toolbar">
-          <button class="btn btn-primary btn-pill" @click="addFiles">添加文件</button>
-          <button class="btn btn-secondary btn-pill" :disabled="!files.length" @click="clearFiles">
+          <button class="btn btn-primary" @click="addFiles">添加文件</button>
+          <button class="btn btn-secondary" :disabled="!files.length" @click="clearFiles">
             清空列表
           </button>
           <span class="flex-1" />
-          <button class="btn btn-secondary btn-pill" :disabled="!files.length" @click="invertSelection">反选</button>
+          <button v-if="previewError" class="btn btn-outline" @click="doPreview">重试预览</button>
+          <button class="btn btn-secondary" :disabled="!files.length" @click="invertSelection">反选</button>
         </div>
         <div ref="tableWrapRef" class="table-wrap drop-area" @scroll.passive="syncTableViewport">
           <table
@@ -976,7 +1006,9 @@ function onColUp() {
                     >
                       <span class="drag-handle-icon" aria-hidden="true"></span>
                     </button>
-                    <button class="row-remove-btn" type="button" title="移除" aria-label="从列表移除文件" @click="removeFile(f)">✕</button>
+                    <button class="row-remove-btn" type="button" title="移除" aria-label="从列表移除文件" @click="removeFile(f)">
+                      <AppIcon name="close" :size="13" />
+                    </button>
                   </div>
                 </td>
               </tr>
@@ -985,11 +1017,11 @@ function onColUp() {
               </tr>
             </tbody>
           </table>
-          <div v-else class="empty-state empty-drop-state">
+          <button v-else type="button" class="empty-state empty-drop-state empty-drop-trigger" :disabled="executing" @click="addFiles">
             <div class="empty-icon"><AppIcon name="rename" :size="28" /></div>
             <div class="empty-title">还没有添加文件</div>
-            <div class="empty-hint">点击左上角「添加文件」或拖拽文件到此处</div>
-          </div>
+            <div class="empty-hint">点击此处或拖拽文件到此处开始重命名</div>
+          </button>
         </div>
       </fieldset>
 
@@ -998,11 +1030,22 @@ function onColUp() {
         <AppTabs id="rename-rules" :model-value="activeTab" label="重命名规则" :options="tabs.map((tab) => ({ value: tab.key, label: tab.label }))" @update:model-value="activeTab = $event as TabKey" />
         <div v-if="currentRules.length" class="active-rules" role="group" aria-label="生效规则，按执行顺序排列">
           <span>执行顺序</span>
-          <button v-for="rule in currentRules" :key="rule.type" type="button"
-            :aria-label="`移除${ruleLabels[rule.type]}规则`" :title="`移除${ruleLabels[rule.type]}规则`"
-            @click="removeRule(rule.type)">
-            {{ ruleLabels[rule.type] }} <AppIcon name="close" :size="12" />
-          </button>
+          <span v-for="(rule, index) in currentRules" :key="rule.type" class="rule-chip">
+            <button v-if="currentRules.length > 1" type="button" class="rule-step-btn" :disabled="index === 0"
+              :aria-label="`前移${ruleLabels[rule.type]}规则`" title="向前移动" @click="moveRule(rule.type, -1)">
+              <AppIcon name="chevron-left" :size="11" />
+            </button>
+            <span class="rule-chip-label">{{ ruleLabels[rule.type] }}</span>
+            <button v-if="currentRules.length > 1" type="button" class="rule-step-btn" :disabled="index === currentRules.length - 1"
+              :aria-label="`后移${ruleLabels[rule.type]}规则`" title="向后移动" @click="moveRule(rule.type, 1)">
+              <AppIcon name="chevron-right" :size="11" />
+            </button>
+            <button type="button" class="rule-remove-btn"
+              :aria-label="`移除${ruleLabels[rule.type]}规则`" :title="`移除${ruleLabels[rule.type]}规则`"
+              @click="removeRule(rule.type)">
+              <AppIcon name="close" :size="12" />
+            </button>
+          </span>
         </div>
         <div class="tab-body glass-card section-card" :id="`rename-rules-${activeTab}-panel`" role="tabpanel" :aria-labelledby="`rename-rules-${activeTab}-tab`">
           <Transition name="tab-fade" mode="out-in">
@@ -1021,8 +1064,8 @@ function onColUp() {
             <div class="option-group output-group">
               <label for="rename-output" class="output-label">保存到</label>
               <input id="rename-output" class="input flex-1" :value="outputDir" placeholder="原目录，修改原文件名" readonly :title="outputDir" />
-              <button class="btn btn-outline btn-sm" @click="pickOutputDir">选择目录</button>
-              <button v-if="outputDir" class="btn btn-secondary btn-sm" @click="outputDir = ''">清除</button>
+              <button class="btn btn-outline" @click="pickOutputDir">选择目录</button>
+              <button v-if="outputDir" class="btn btn-secondary" @click="outputDir = ''">清除</button>
             </div>
             <div class="action-controls">
               <button class="btn btn-outline" :disabled="!canUndo" :aria-busy="pendingAction === 'undo'" @click="undo">撤销</button>
@@ -1076,6 +1119,17 @@ function onColUp() {
   height: 100%;
   min-height: 240px;
   box-sizing: border-box;
+}
+.empty-drop-trigger {
+  border: 1px dashed var(--color-border-strong);
+  border-radius: var(--radius);
+  background: var(--color-surface-subtle);
+  cursor: pointer;
+  transition: background-color var(--transition-fast), border-color var(--transition-fast);
+}
+.empty-drop-trigger:hover:not(:disabled) {
+  background: var(--color-primary-bg);
+  border-color: var(--color-primary);
 }
 .rename-table {
   --col-check-min-width: 190px;
@@ -1437,20 +1491,38 @@ function onColUp() {
   font-size: var(--font-sm);
   padding: 6px 2px;
 }
-.active-rules button {
+.rule-chip {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
+  gap: 3px;
   color: var(--color-primary-dark);
   background: var(--color-primary-bg);
   border: 1px solid var(--color-primary-light);
-  font: inherit;
-  padding: 4px 8px;
+  padding: 3px 6px;
   border-radius: var(--radius);
-  cursor: pointer;
 }
-.active-rules button:hover, .active-rules button:focus-visible {
-  border-color: currentColor;
+.rule-chip-label {
+  padding: 0 2px;
+  font-weight: 500;
+}
+.rule-step-btn,
+.rule-remove-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  border-radius: var(--radius-sm);
+  color: var(--color-primary-dark);
+  transition: background-color var(--transition-fast), opacity var(--transition-fast);
+}
+.rule-step-btn:hover:not(:disabled),
+.rule-remove-btn:hover:not(:disabled) {
+  background: var(--color-primary-light);
+}
+.rule-step-btn:disabled {
+  opacity: 0.3;
+  cursor: not-allowed;
 }
 .tab-bar {
   display: grid;

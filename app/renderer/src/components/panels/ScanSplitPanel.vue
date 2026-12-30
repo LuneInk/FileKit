@@ -21,7 +21,7 @@ import type { MarkerPolicy } from "../../scan-review";
 import { reviewSegments } from "../../pdf-workbench";
 import { useScanRegion } from "./scan/useScanRegion";
 import { buildOptions, defaultScanForm, detectors, readScanForm, scanProblem } from "./scan/scan-options";
-import { asRecord, formatProbe, formatQuickScan, type TuneResult } from "./scan/scan-feedback";
+import { asRecord, formatProbe, formatQuickScan, scanProgressDetail, type TuneResult } from "./scan/scan-feedback";
 
 import { reviewSnapshot, type Review, type ScanAction, type Submission } from "./scan/scan-snapshot";
 
@@ -187,6 +187,8 @@ const progressText = computed(() => {
   const status = scanPhaseLabel(phase) || (queued ? "排队中" : "准备扫描");
   return total ? `${status} · ${current}/${total}` : status;
 });
+const progressDetail = computed(() => taskState.value.phase === "scanning"
+  ? scanProgressDetail(taskState.value.savedMarkers, taskState.value.etaSeconds) : "");
 const scanBannerKind = computed(() => {
   if (scanTaskBusy.value || reviewBusy.value) return "info";
   if (error.value || (pdfPath.value && validationIssue.value && !checkingPdf.value && !previewLoading.value)) return "warning";
@@ -233,7 +235,10 @@ function applySavedScan(settings: Record<string, unknown>) {
 // The marker policy and page-count warnings can be edited in review
 // without running the detector again.
 function reviewConfiguration() {
-  const { min_segment_pages, max_segment_pages, marker_as_first_page, exclude_marker_page, ...rules } = effectiveOptions.value;
+  const {
+    min_segment_pages, max_segment_pages, marker_as_first_page, exclude_marker_page,
+    performance_mode, enable_multithread, enable_gpu, ...rules
+  } = effectiveOptions.value;
   return JSON.stringify([pdfPath.value, referenceImage.value, rules]);
 }
 watch([reviewConfiguration, referenceImage], ([, reference], [, previousReference]) => {
@@ -281,7 +286,7 @@ function canReplaceSource() {
     && !dialogState.open && !document.querySelector?.("dialog[open]");
 }
 async function unchangedSources(plan: Review, reference: string) {
-  const checked = await window.engine!.pdfSplit.validate(plan.pdfPath);
+  const checked = await window.engine!.pdfSplit.validate(plan.pdfPath, true);
   if (!checked.valid || !checked.signature || checked.signature !== plan.signature || checked.page_count !== plan.total) {
     return "document";
   }
@@ -457,7 +462,7 @@ async function updatePdfPageCount() {
   checkingPdf.value = Boolean(path && window.engine?.pdfSplit?.validate);
   if (!path || !window.engine?.pdfSplit?.validate) return;
   try {
-    const result = await window.engine.pdfSplit.validate(path);
+    const result = await window.engine.pdfSplit.validate(path, true);
     if (token !== pdfPageCountToken || path !== pdfPath.value) return;
     if (!result.valid || !result.page_count) {
       pdfProblem.value = result.message || "无法读取此 PDF，请重新选择文件。";
@@ -571,7 +576,7 @@ function snapshotScanWorkspace(): WorkspaceState {
     state.review = {
       source: 0, total: r.total, markers: [...r.markers],
       segments: r.segments?.map(group => [...group]) || reviewSegments(r.total, r.markers, r.options.marker_as_first_page !== false, !!r.options.exclude_marker_page),
-      options: { ...r.options }, expanded: reviewExpanded.value, markerEvidence: r.markerEvidence,
+      options: { ...r.options }, expanded: reviewExpanded.value, markerEvidence: r.markerEvidence, suspectPages: r.suspectPages,
     };
   }
   return state;
@@ -602,7 +607,7 @@ const workspace = useWorkspacePersistence("scan", snapshotScanWorkspace, async s
       pdfPath: reviewedSource.path, signature: reviewedSource.signature, total: r.total,
       referenceSignature: reference?.signature || undefined,
       markers: [...r.markers], segments: r.segments.map(group => [...group]),
-      options: r.options as ScanSplitOptions, markerEvidence: r.markerEvidence,
+      options: r.options as ScanSplitOptions, markerEvidence: r.markerEvidence, suspectPages: r.suspectPages,
     } : null;
     reviewExpanded.value = r?.expanded !== false;
     previousReview.value = null;
@@ -728,7 +733,7 @@ onBeforeUnmount(() => {
       <ScanReview v-if="review" :key="reviewVersion" :active="reviewExpanded && panelActive"
         :pdf-path="review.pdfPath" :signature="review.signature" :total="review.total"
         :initial-markers="review.markers" :initial-segments="review.segments" :options="review.options"
-        :marker-evidence="review.markerEvidence" :ocr-support="review.ocrSupport"
+        :marker-evidence="review.markerEvidence" :suspect-pages="review.suspectPages" :ocr-support="review.ocrSupport"
         :output-dir="outputDir" v-model:prefix="prefix" :unavailable="documentUnavailable"
         :output-needs-selection="outputNeedsSelection"
         v-model:compression="scanOutputCompression" v-model:ocr="scanOutputOcr"
@@ -763,7 +768,7 @@ onBeforeUnmount(() => {
                   <g transform="rotate(9 82 44)" opacity=".5"><rect x="59" y="13" width="44" height="59" rx="5" fill="var(--color-surface)" /></g>
                   <rect x="31" y="5" width="54" height="70" rx="6" fill="var(--color-surface)" />
                   <path d="M43 21h18m-18 9h29M43 37h24m-24 7h17M43 60h11" opacity=".55" />
-                  <circle cx="71" cy="56" r="8" stroke="#d64848" /><circle cx="71" cy="56" r="5.5" stroke="#d64848" opacity=".75" />
+                  <circle cx="71" cy="56" r="8" stroke="var(--color-danger)" /><circle cx="71" cy="56" r="5.5" stroke="var(--color-danger)" opacity=".75" />
                   <path d="M58 50v-6h6m14 0h6v6m0 12v6h-6m-14 0h-6v-6" stroke-width="2" />
                 </g>
               </svg>
@@ -883,6 +888,7 @@ onBeforeUnmount(() => {
         </section>
         <div v-if="scanTaskBusy" class="status" role="status">
           {{ progressText }}
+          <div v-if="progressDetail" class="progress-detail">{{ progressDetail }}</div>
           <div class="progress" :class="{ indeterminate: !taskState.total }">
             <div class="progress-bar" :style="{ width: taskState.total ? taskState.current / taskState.total * 100 + '%' : undefined }" />
           </div>
@@ -1058,7 +1064,7 @@ onBeforeUnmount(() => {
   box-shadow: 0 0 0 10000px rgb(15 23 42 / 9%);
 }
 .roi-box.inactive { border-style: dashed; border-color: var(--color-gray-400); background: transparent; box-shadow: none; }
-.roi-padding { border: 2px dashed #b45309; background: rgb(245 158 11 / 8%); }
+.roi-padding { border: 2px dashed var(--color-warning); background: color-mix(in srgb, var(--color-warning) 10%, transparent); }
 .zoom-control {
   position: absolute;
   right: 9px;
@@ -1090,7 +1096,7 @@ onBeforeUnmount(() => {
 .trial-bar { flex-shrink: 0; margin: 0; gap: 7px; padding: 12px; }
 .trial-actions { justify-content: space-between; flex-wrap: wrap; gap: 8px; }
 .trial-actions .row { gap: 6px; }
-.trial-actions .btn-sm { height: 31px; padding-inline: 6px; }
+.trial-actions .btn-sm { height: 32px; padding-inline: 6px; }
 .trial-actions :deep(input) { padding-inline: 5px 2px; width: 74px; text-align: center; }
 .trial-actions [aria-invalid=true] { border-color: var(--color-warning); }
 .trial-bar p { margin: 2px 0 0; }
@@ -1101,6 +1107,7 @@ onBeforeUnmount(() => {
 .scan-actions .btn-primary { flex: 1; }
 .status { color: var(--color-info-text); background: var(--color-info-surface); }
 .progress { margin-top: 5px; }
+.progress-detail { margin-top: 3px; font-size: var(--font-sm); font-variant-numeric: tabular-nums; }
 @container (max-width: 512px) {
   .trial-actions .row { gap: 4px; }
   .trial-actions .btn { font-size: var(--font-sm); padding-inline: 7px; }

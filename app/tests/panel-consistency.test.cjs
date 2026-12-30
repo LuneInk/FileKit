@@ -3,6 +3,7 @@ const assert = require('node:assert/strict');
 const { componentFixture } = require('./component-fixture.cjs');
 
 const valid = {valid:true, page_count:2, message:'OK'};
+const sameNames = async files => files.map(old => ({ old, new: old }));
 const tick = () => new Promise(resolve => setImmediate(resolve));
 function deferred() {
   let resolve;
@@ -121,12 +122,14 @@ for (const action of ['clearFiles','removeFile']) test('late PDF previews cannot
 });
 
 test('custom base name precedes shared numbering and removing a rule updates both editors',async t=>{
-  const state=fixture(t,'Rename',{rename:{preview:async()=>[]}});
+  const state=fixture(t,'Rename',{rename:{preview:sameNames}});
   state.appendFiles(['a.pdf','b.pdf']);
   const number={type:'insert_number',start:7,step:2,digits:3,position:'后缀'};
   state.insertTabRules=[number];
   state.updateCustomEditorRules([...state.customEditorRules,{type:'uniform_name',base_name:'合同'}]);
   assert.deepEqual(Array.from(state.bridgeRules, r=>r.type),['uniform_name','insert_number']);
+  assert.equal(state.canRun,false);
+  await state.doPreview();
   assert.equal(state.canRun,true);
   state.removeRule('uniform_name');
   assert.equal(state.bridgeRules.length,1);
@@ -158,7 +161,7 @@ test('same folder preview collisions block only in-place execution and clear on 
 
 test('undo maps selection and file sizes back without selecting untouched rows', async t=>{
   const state=fixture(t,'Rename',{rename:{
-    preview:async()=>[],
+    preview:sameNames,
     undo:async()=>({restored:[{from:'after.pdf',to:'before.pdf'}],failed:[]}),
   }},{statPaths:async paths=>paths.map(path=>({ok:true,value:{isFile:true,path,size:path==='skip.pdf'?999:123}}))});
   state.dialog.confirm=async()=>true;
@@ -178,7 +181,7 @@ test('undo maps selection and file sizes back without selecting untouched rows',
 
 test('rename distinguishes unchanged files, replaces stale feedback and confirms the actual undo batch', async t=>{
   const state=fixture(t,'Rename',{rename:{
-    preview:async()=>[],
+    preview:sameNames,
     execute:async()=>({total:2,successful:2,failed:0,unchanged:1,undo_token:'t',operations:[
       {success:true,operation_type:'overwrite',original_path:'a.png',new_path:'b.png'},
       {success:true,operation_type:'overwrite',original_path:'skip.png',new_path:'skip.png'},
@@ -193,6 +196,7 @@ test('rename distinguishes unchanged files, replaces stale feedback and confirms
   state.appendFiles(['a.png','skip.png']);
   notes.length=0;
   state.insertTabRules=[{type:'insert_text',text:'test'}];
+  await state.doPreview();
   await state.execute();
   assert.match(state.renameBannerMessage,/已重命名 1 个文件，1 个文件名未改变/);
   assert.equal(state.lastOperations.length,1);
@@ -205,13 +209,14 @@ test('rename distinguishes unchanged files, replaces stale feedback and confirms
 
 test('unchanged names from an older engine are not shown as a change, edits reset the summary',async t=>{
   const state=fixture(t,'Rename',{rename:{
-    preview:async()=>[],
+    preview:sameNames,
     execute:async()=>({total:1,successful:1,failed:0,operations:[
       {success:true,operation_type:'overwrite',original_path:'a.png',new_path:'a.png'},
     ]}),
   }});
   state.appendFiles(['a.png']);
   state.insertTabRules=[{type:'insert_text',text:'a'}];
+  await state.doPreview();
   await state.execute();
   assert.equal(state.renameBannerMessage,'1 个文件名未改变');
   assert.equal(state.canUndo,false);
@@ -228,6 +233,7 @@ test('rename execution failure stays visible through background preview until re
   }});
   state.appendFiles(['a.png']);
   state.insertTabRules=[{type:'insert_text',text:'test'}];
+  await state.doPreview();
   assert.equal(state.canRun,true);
   await state.execute();
   await state.doPreview();
@@ -240,13 +246,91 @@ test('rename execution failure stays visible through background preview until re
 
 test('rename never treats a copy as an in-place move when the output changes during execution',async t=>{
   const result=deferred();
-  const state=fixture(t,'Rename',{rename:{preview:async()=>[],execute:()=>result.promise}});
+  const state=fixture(t,'Rename',{rename:{preview:sameNames,execute:()=>result.promise}});
   state.appendFiles(['a.png']);
   state.insertTabRules=[{type:'insert_text',text:'test'}];
   state.outputDir='out';
+  await state.doPreview();
   const pending=state.execute();
   state.outputDir='';
   result.resolve({successful:1,failed:0,total:1,operations:[{success:true,original_path:'a.png',new_path:'out/b.png'}]});
   await pending;
   assert.equal(state.files[0],'a.png');
+});
+
+test('PDF auto-preview waits for the final batch, including a trailing invalid input', async t => {
+  const calls = [];
+  const state = fixture(t, 'PdfSplit', {pdfSplit: {
+    validate: async path => path === 'bad.pdf' ? {...valid, valid:false} : valid,
+    previewMany: async (files, cfg) => {
+      calls.push([[...files], cfg.file_prefix]);
+      return {plans:{'a.pdf':{valid:true, outputs:[]}}, lines:[cfg.file_prefix + 'a_part1.pdf']};
+    },
+  }});
+  const first = state.appendFiles(['a.pdf']);
+  const last = state.appendFiles(['bad.pdf']);
+  await Promise.all([first, last]);
+  assert.equal(state.pendingPaths.size, 0);
+  assert.ok(state.previewTimer);
+  await new Promise(resolve => setTimeout(resolve, 300));
+  assert.deepEqual(calls, [[['a.pdf'], '']]);
+  assert.equal(state.previewStale, false);
+  state.filePrefix = '票据-';
+  await tick();
+  assert.equal(state.previewStale, true);
+  await new Promise(resolve => setTimeout(resolve, 300));
+  assert.equal(state.previewStale, false);
+  assert.deepEqual(calls[1], [['a.pdf'], '票据-']);
+});
+
+test('rename rule moves invalidate the preview immediately and reject older responses', async t => {
+  const old = deferred();
+  const executed = [];
+  let count = 0;
+  const state = fixture(t, 'Rename', {rename:{
+    preview: async (files, rules) => {
+      if (++count === 2) return old.promise;
+      return [{old:files[0], new:rules[0].type === 'replace_text' ? 'ab.pdf' : 'ac.pdf'}];
+    },
+    execute: async (files, rules) => {
+      executed.push(Array.from(rules, rule => rule.type));
+      return {total:1, successful:1, failed:0, operations:[]};
+    },
+  }});
+  state.appendFiles(['a.pdf']);
+  state.insertTabRules = [{type:'insert_text', text:'b'}];
+  state.replaceTabRules = [{type:'replace_text', find:'b', replace:'c'}];
+  await state.doPreview();
+  assert.equal(state.previewMap.get('a.pdf'), 'ac.pdf');
+  const delayed = state.doPreview();
+  state.moveRule('replace_text', -1);
+  assert.equal(state.previewMap.size, 0);
+  assert.equal(state.canRun, false);
+  await state.execute();
+  assert.equal(executed.length, 0);
+  await new Promise(resolve => setTimeout(resolve, 300));
+  old.resolve([{old:'a.pdf', new:'ac.pdf'}]);
+  await delayed;
+  assert.equal(state.previewMap.get('a.pdf'), 'ab.pdf');
+  assert.equal(state.canRun, true);
+  await state.execute();
+  assert.deepEqual(executed, [['replace_text', 'insert_text']]);
+  state.updateCustomEditorRules([{type:'uniform_name', base_name:'合同'}]);
+  assert.deepEqual(Array.from(state.bridgeRules, r => r.type), ['uniform_name','replace_text','insert_text']);
+});
+
+test('rename refuses incomplete previews and a retry uses the current file order', async t => {
+  let bad = true;
+  const state = fixture(t, 'Rename', {rename:{
+    preview: async files => bad ? [{old:'other.pdf',new:'other-new.pdf'}] : sameNames(files),
+  }});
+  state.appendFiles(['a.pdf']);
+  state.insertTabRules = [{type:'insert_text',text:'b'}];
+  await state.doPreview();
+  assert.match(state.error, /不一致/);
+  assert.equal(state.canRun, false);
+  bad = false;
+  await state.doPreview();
+  assert.equal(state.error, '');
+  assert.equal(state.canRun, true);
 });

@@ -2,9 +2,9 @@
 //! cropped view, but evidence always uses normalized full-page coordinates.
 use crate::{apply_roi, expand_roi, scale_roi, Roi};
 use filekit_pdf::{error, Result};
-use image::RgbImage;
+use image::{GrayImage, RgbImage};
 use serde_json::Value;
-use std::borrow::Cow;
+use std::{borrow::Cow, sync::OnceLock};
 
 #[derive(Clone, Copy)]
 pub(super) struct Selection {
@@ -50,6 +50,7 @@ impl Selection {
 
 pub(super) struct PageView<'a> {
     pub image: Cow<'a, RgbImage>,
+    gray: OnceLock<GrayImage>,
     origin: (i32, i32),
     page: (u32, u32),
 }
@@ -64,6 +65,7 @@ impl<'a> PageView<'a> {
         let Some(selection) = region else {
             return Ok(Self {
                 image: Cow::Borrowed(page),
+                gray: OnceLock::new(),
                 origin: (0, 0),
                 page: dimensions,
             });
@@ -76,9 +78,16 @@ impl<'a> PageView<'a> {
         };
         Ok(Self {
             image,
+            gray: OnceLock::new(),
             origin: (rect.x, rect.y),
             page: dimensions,
         })
+    }
+
+    /// Only the region actually used by a detector can share its luminance.
+    /// A stricter feature selection and each DPI retry get distinct views.
+    pub(super) fn gray(&self, gpu: Option<&crate::accelerator::Gpu>) -> &GrayImage {
+        self.gray.get_or_init(|| super::gray(&self.image, gpu))
     }
 
     pub(super) fn normalized_box(
@@ -134,6 +143,8 @@ mod tests {
         let selection = Selection::new(Roi::new(25, 50, 50, 100), (100, 200), true).unwrap();
         let region = PageView::new(&page, Some(selection), true).unwrap();
         assert_eq!(region.image.dimensions(), (100, 200));
+        assert!(region.gray.get().is_none());
+        assert!(std::ptr::eq(region.gray(None), region.gray(None)));
         assert_eq!(
             region.normalized_box((0.25, 0.5, 0.5, 0.25)),
             Some([0.375, 0.5, 0.25, 0.125])

@@ -5,6 +5,8 @@ export type TaskState = {
   phase: string;
   current: number;
   total: number;
+  savedMarkers?: number;
+  etaSeconds?: number;
   file: string;
   running: boolean;
   queued: boolean;
@@ -84,6 +86,8 @@ export function useEngineTask(opts: {
         state.value.phase = String(params.phase || "");
         state.value.current = Number.isFinite(Number(params.current)) ? Number(params.current) : 0;
         state.value.total = Number.isFinite(Number(params.total)) ? Number(params.total) : 0;
+        state.value.savedMarkers = params.saved_markers;
+        state.value.etaSeconds = params.eta_seconds;
         if (params.file) state.value.file = String(params.file);
       } else if (method === 'task.state') {
         const labels: Record<string, string> = { pausing: '等待当前处理结束后暂停', paused: '已暂停，可在任务中心继续', running: '已继续处理', queued: '排队中', cancelling: '正在取消' };

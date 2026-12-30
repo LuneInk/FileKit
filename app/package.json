@@ -1,6 +1,6 @@
 {
   "name": "filekit",
-  "version": "3.0.0",
+  "version": "3.0.1",
   "description": "FileKit - 桌面文件处理工具箱",
   "engines": {
     "node": "^20.19.0 || >=22.12.0"

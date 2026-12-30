@@ -190,6 +190,125 @@ fn request(
 }
 
 #[test]
+fn performance_modes_keep_the_same_order_and_explicit_skip_is_serial() {
+    let mut p = json!({
+        "pdf_path":sample_pdf(),
+        "options":{"detection_mode":"stamp","dpi":96,"performance_mode":"eco",
+                   "enable_multithread":true,"enable_gpu":true}
+    });
+    let scan = |p: &Value| request("scan_split.scan_only", p, &()).unwrap();
+    let serial = scan(&p);
+    assert_eq!(serial["marker_pages"], json!([0, 2, 4]));
+    assert_eq!(serial["performance_stats"]["threads"], 1);
+    assert_eq!(serial["performance_stats"]["peak_in_flight"], 1);
+    assert_eq!(serial["performance_stats"]["gpu_requested"], false);
+    for mode in ["smart", "performance", "custom"] {
+        p["options"]["performance_mode"] = json!(mode);
+        p["options"]["enable_gpu"] = json!(false);
+        let full = scan(&p);
+        assert_eq!(serial["marker_evidence"], full["marker_evidence"]);
+        assert_eq!(serial["marker_pages"], full["marker_pages"]);
+        let stats = &full["performance_stats"];
+        assert_eq!(stats["performance_mode"], mode);
+        assert_eq!(stats["pages_scanned"], 6);
+        assert_eq!(stats["pages_skipped"], 0);
+        assert_eq!(stats["peak_in_flight"], stats["pipeline_depth"]);
+        assert!((1..=4).contains(&stats["peak_in_flight"].as_u64().unwrap()));
+        p["options"]["qrcode_skip_pages"] = json!(1);
+        let skipped = scan(&p);
+        assert_eq!(skipped["marker_pages"], serial["marker_pages"]);
+        assert_eq!(skipped["performance_stats"]["peak_in_flight"], 1);
+        assert_eq!(skipped["performance_stats"]["pages_scanned"], 3);
+        p["options"]["qrcode_skip_pages"] = json!(0);
+    }
+    p["options"]["performance_mode"] = json!("unknown");
+    assert!(request("scan_split.scan_only", &p, &()).is_err());
+}
+
+#[test]
+fn deep_qr_and_features_overlap_without_reordering_retries_or_checkpoint_hints() {
+    let tmp = tempfile::tempdir().unwrap();
+    let pdf = tmp.path().join("page-workers.pdf");
+    let good = crate::qr::tests::render_qr_rgb("BATCH-PRIVATE-0001", 232);
+    let mut damaged = good.clone();
+    for (x, y, pixel) in damaged.enumerate_pixels_mut() {
+        if x >= 102 && y >= 102 {
+            *pixel = image::Rgb([255; 3]);
+        }
+    }
+    let other = crate::qr::tests::render_qr_rgb("UNRELATED-PRIVATE", 232);
+    let pages = [good.clone(), damaged, other, good];
+    let mut builder = filekit_pdf::assemble::Assembler::new(pages.len()).unwrap();
+    for (index, img) in pages.into_iter().enumerate() {
+        builder.put_image(index, img, 232., 232., 98).unwrap();
+    }
+    builder.finish("test").unwrap().save(&pdf).unwrap();
+    let mut p = json!({
+        "pdf_path":pdf,"reference_image_path":pdf,
+        "options":{"detection_mode":"qrcode","dpi":72,"performance_mode":"performance",
+            "qrcode_text_contains":"BATCH-","qrcode_max_attempts":12,"qrcode_dpi_retries":1,
+            "qrcode_precheck":false,"nfeatures":350,"min_matches":12,"reference_page_index":0}
+    });
+    let scan = |p: &Value| {
+        let result = request("scan_split.scan_only", p, &()).unwrap();
+        let stats = &result["performance_stats"];
+        assert_eq!(stats["pages_scanned"], 4);
+        assert_eq!(stats["peak_in_flight"], stats["pipeline_depth"]);
+        if stats["threads"].as_u64().unwrap() > 1 {
+            assert!(stats["peak_in_flight"].as_u64().unwrap() > 1);
+        }
+        assert!(!result.to_string().contains("PRIVATE"));
+        result
+    };
+    let deep = scan(&p);
+    assert_eq!(deep["marker_pages"], json!([0, 3]));
+    assert_eq!(
+        deep["suspect_pages"],
+        json!([{"page_index":1,"reason":"qr_undecoded"}])
+    );
+    assert_eq!(deep["performance_stats"]["dpi_fallback_attempts"], 2);
+    p["options"]["qrcode_precheck"] = json!(true);
+    let fast = scan(&p);
+    assert_eq!(fast["marker_pages"], deep["marker_pages"]);
+    assert_eq!(fast["suspect_pages"], deep["suspect_pages"]);
+    p["options"]["detection_mode"] = json!("feature");
+    let features = scan(&p);
+    assert!(features["marker_pages"]
+        .as_array()
+        .unwrap()
+        .contains(&json!(0)));
+    assert!(features["marker_pages"]
+        .as_array()
+        .unwrap()
+        .contains(&json!(3)));
+}
+
+#[test]
+fn stamp_acceleration_preserves_marker_order_and_full_page_evidence() {
+    crate::accelerator::configure_loader();
+    let mut p = json!({
+        "pdf_path":sample_pdf(), "reference_image_path": sample_pdf(),
+        "options":{"detection_mode":"stamp", "dpi":96, "use_roi":true,
+                   "reference_roi":[530, 20, 420, 630], "qrcode_skip_pages":1}
+    });
+    let scan = |params: &Value| request("scan_split.scan_only", params, &()).unwrap();
+    let base = scan(&p);
+    assert_eq!(base["marker_pages"], json!([0, 2, 4]));
+    for (threads, gpu) in [(true, false), (false, true), (true, true)] {
+        p["options"]["enable_multithread"] = json!(threads);
+        p["options"]["enable_gpu"] = json!(gpu);
+        let result = scan(&p);
+        assert_eq!(result["marker_pages"], base["marker_pages"]);
+        assert_eq!(result["marker_evidence"], base["marker_evidence"]);
+        let stats = &result["performance_stats"];
+        assert_eq!(stats["pages_skipped"], 3);
+        if gpu && stats["gpu_fallback"] != true {
+            assert!(stats["gpu_passes"].as_u64().unwrap() > 0);
+        }
+    }
+}
+
+#[test]
 fn strict_and_tolerant_roi_match_the_selected_geometry_on_a_real_pdf() {
     let path = sample_pdf();
     // At 180 DPI the red stamp begins beyond x=696. A rectangle touching
@@ -258,6 +377,8 @@ fn mixed_page(dir: &Path) -> Value {
 fn any_and_all_distinguish_the_same_stamp_with_matching_or_unrelated_qr() {
     let tmp = tempfile::tempdir().unwrap();
     let mut params = mixed_page(tmp.path());
+    params["options"]["qrcode_precheck"] = json!(true);
+    params["options"]["performance_mode"] = json!("smart");
     let probe = |p: &Value| request("scan_split.probe_page", p, &()).unwrap();
     let any = probe(&params);
     assert_eq!(any["marked"], true);
@@ -362,6 +483,7 @@ fn resumed_scan_returns_previous_evidence_and_writes_only_new_markers() {
         fn scan_progress(&self, page: usize, total: usize, data: &Value) -> Result<()> {
             assert_eq!((page, total), (6, 6));
             assert_eq!(data["markers_delta"], json!([2, 4]));
+            assert_eq!(data["suspect_pages_delta"], json!([]));
             assert_eq!(data["marker_evidence_delta"][0]["page_index"], 2);
             assert_eq!(data["marker_evidence_delta"].as_array().unwrap().len(), 2);
             assert!(!data.to_string().contains("infos"));
@@ -377,11 +499,15 @@ fn resumed_scan_returns_previous_evidence_and_writes_only_new_markers() {
     )
     .unwrap();
     let params = json!({"pdf_path":path,"file_signature":src.signature,"options":{"detection_mode":"stamp","dpi":96}});
+    let mut params = params;
+    params["options"]["performance_mode"] = json!("smart");
     let prior = json!({"page_index":0,"hits":[{"kind":"stamp","bbox":[0.67,0.08,0.16,0.12]}]});
+    let hint = json!({"page_index":1,"reason":"stamp_borderline"});
     let checkpoint = Checkpoint(
-        json!({"next":2,"total":6,"signature":src.signature,"markers":[0],"marker_evidence":[prior]}),
+        json!({"next":2,"total":6,"signature":src.signature,"markers":[0],"marker_evidence":[prior],"suspect_pages":[hint]}),
     );
     let result = request("scan_split.scan_only", &params, &checkpoint).unwrap();
+    assert_eq!(result["suspect_pages"], json!([hint]));
     assert_eq!(result["marker_pages"], json!([0, 2, 4]));
     assert_eq!(result["marker_evidence"][0], prior);
     assert_eq!(result["marker_evidence"].as_array().unwrap().len(), 3);

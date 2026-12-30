@@ -17,6 +17,20 @@ struct Progress {
     sent: Option<Instant>,
     persisted: Option<Instant>,
     warned: bool,
+    scan_origin: Option<(Instant, usize)>,
+    saved_markers: usize,
+}
+
+impl Progress {
+    fn scan_eta(&mut self, now: Instant, current: usize, total: usize) -> Option<u64> {
+        let (start, first) = *self.scan_origin.get_or_insert((now, current));
+        let elapsed = now.duration_since(start).as_secs_f64();
+        let pages = current.saturating_sub(first);
+        if pages < 8 || elapsed < 3. || current >= total {
+            return None;
+        }
+        Some((elapsed * (total - current) as f64 / pages as f64).ceil() as u64)
+    }
 }
 #[derive(Default)]
 struct LogTail {
@@ -81,6 +95,9 @@ impl Task {
     pub fn state(&self, state: &str) {
         if self.ctl.is_finished() {
             return;
+        }
+        if matches!(state, "paused" | "running") {
+            self.progress.lock().scan_origin = None;
         }
         if let Some(s) = &self.stores {
             if let Err(e) = s.journal.lock().state(&self.id, state) {
@@ -297,10 +314,14 @@ impl Events for Task {
                 }
             }
         }
-        notify(
-            "task.progress",
-            json!({"task_id":self.id,"phase":phase,"current":current,"total":total}),
-        );
+        let mut event = json!({"task_id":self.id,"phase":phase,"current":current,"total":total});
+        if phase == "scanning" {
+            event["saved_markers"] = json!(p.saved_markers);
+            if let Some(eta) = p.scan_eta(Instant::now(), current, total) {
+                event["eta_seconds"] = json!(eta);
+            }
+        }
+        notify("task.progress", event);
     }
     fn authorize_output(&self, dir: &Path) -> Result<()> {
         self.output.check(dir)
@@ -339,12 +360,15 @@ impl Events for Task {
         Ok(())
     }
     fn scan_resume(&self) -> Option<Value> {
-        self.stores.as_ref()?.journal.lock().saved_scan(&self.id)
+        let saved = self.stores.as_ref()?.journal.lock().saved_scan(&self.id)?;
+        self.progress.lock().saved_markers = saved["markers"].as_array().map_or(0, Vec::len);
+        Some(saved)
     }
     fn scan_progress(&self, _page: usize, _total: usize, data: &Value) -> Result<()> {
         if let Some(s) = &self.stores {
             s.journal.lock().scan(&self.id, data)?;
         }
+        self.progress.lock().saved_markers += data["markers_delta"].as_array().map_or(0, Vec::len);
         Ok(())
     }
     fn log(&self, message: &str) {
@@ -363,6 +387,30 @@ impl Events for Task {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn eta_waits_for_samples_and_ignores_the_pre_resume_range() {
+        let mut progress = Progress::default();
+        let start = Instant::now();
+        assert_eq!(progress.scan_eta(start, 1200, 3000), None);
+        assert_eq!(
+            progress.scan_eta(start + Duration::from_secs(1), 1209, 3000),
+            None
+        );
+        assert_eq!(
+            progress.scan_eta(start + Duration::from_secs(4), 1240, 3000),
+            Some(176)
+        );
+        progress.scan_origin = None;
+        assert_eq!(
+            progress.scan_eta(start + Duration::from_secs(180), 1241, 3000),
+            None
+        );
+        assert_eq!(
+            progress.scan_eta(start + Duration::from_secs(200), 3000, 3000),
+            None
+        );
+    }
+
     #[test]
     fn receipts_stay_in_the_authorized_directory() {
         let dir = tempfile::tempdir().unwrap();

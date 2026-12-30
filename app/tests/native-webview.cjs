@@ -91,11 +91,49 @@ async function selectStampArea(page, snap, name) {
   await page.getByRole('dialog').waitFor({ state: 'hidden' });
 }
 
+async function reviewHints({ page, source, choose, snap }) {
+  const { button, text, picked } = controls(page);
+  const file = path.join(source, '08-review-hints.pdf');
+  await choose(button('选择 PDF'), file);
+  await picked('scan-pdf', file);
+  await page.getByAltText('源文件第 1 页', { exact: true }).waitFor();
+  await button('全量扫描并复核').click();
+  await text('分段复核');
+  await button('确认导出 3 份').waitFor();
+  const filter = page.locator('.suspect-filter:visible');
+  await filter.click();
+  assert.equal(await filter.getAttribute('aria-pressed'), 'true');
+  // TransitionGroup keeps the old cards mounted during their exit animation.
+  await page.waitForFunction(() => document.querySelectorAll('.scan-review .page-card').length === 4);
+  const displayed = page.locator('.marker-toggle:visible');
+  assert.deepEqual(await displayed.evaluateAll(items => items.map(b => b.dataset.reviewPage)), ['0', '1', '2', '4']);
+  await page.locator('button.page-hint').filter({ hasText: '印章或矩形红框' }).waitFor();
+  const damaged = page.locator('[data-review-page="2"]:visible');
+  assert.equal(await damaged.getAttribute('aria-pressed'), 'false');
+  await page.locator('button.page-hint').filter({ hasText: '二维码未解出' }).waitFor();
+  await snap('04-review-hints');
+  await damaged.click();
+  await button('确认导出 4 份').waitFor();
+  assert.equal(await damaged.getAttribute('aria-pressed'), 'true');
+  await button('撤销修改').click();
+  await button('确认导出 3 份').waitFor();
+  assert.equal(await filter.getAttribute('aria-pressed'), 'true');
+  await page.locator('button.page-hint').filter({ hasText: '二维码未解出' }).click();
+  await page.locator('[data-review-page="5"]:visible').waitFor();
+  await button('全部页面').waitFor();
+  assert.equal(await button('全部页面').getAttribute('aria-pressed'), 'true');
+  assert.equal(await displayed.count(), 6);
+  assert.equal(await damaged.getAttribute('aria-pressed'), 'false');
+  await button('返回参数').click();
+  console.log('PASS review-only QR and borderline seal hints, edit, undo and view in context');
+}
+
 async function scanFlow(app) {
   const { page, source, choose, out, snap } = app;
   const { button, text, nav, picked } = controls(page);
   const checkFiles = checkOutput(out);
   await nav('扫描拆分');
+  await reviewHints(app);
   const marks = path.join(source, '03-scan-markers.pdf');
   await choose(button('选择 PDF'), marks);
   await picked('scan-pdf', marks);
@@ -118,6 +156,13 @@ async function scanFlow(app) {
   await selectStampArea(page, snap, '05-area');
   assert.equal(await local.isChecked(), true);
   await page.locator('summary:visible').filter({ hasText: '性能选项' }).click();
+  const modes = page.getByRole('group', { name: '性能模式' });
+  for (const name of ['智能', '节能', '高性能', '自定义']) {
+    const mode = modes.getByRole('button', { name, exact: true });
+    await mode.click();
+    assert.equal(await mode.getAttribute('aria-pressed'), 'true');
+    assert.equal(await page.getByRole('checkbox', { name: 'OpenCL 加速' }).count(), Number(name === '自定义'));
+  }
   for (const label of ['多线程处理', 'OpenCL 加速']) {
     await page.getByRole('checkbox', { name: label }).check();
   }
@@ -245,6 +290,14 @@ async function suite(app, start) {
   await button('展开导航栏').click();
   for (let i = 0; i < 3; i++) await button(/切换主题/).click();
   await snap('00-home');
+  const presets = page.locator('.processing-presets:visible');
+  await presets.locator('summary').click();
+  await button('保存当前参数为方案').click();
+  await presets.getByLabel('方案名称').fill('测试取消');
+  await presets.getByRole('button', { name: '取消' }).click();
+  await button('保存当前参数为方案').waitFor();
+  assert.equal(await presets.getByLabel('方案名称').count(), 0);
+  await presets.locator('summary').click();
   await choose(button('添加 PDF / 图片'), sample('04-blank-and-black.pdf'));
   await text(/共 4 页/);
   await button('选择第 2 页，双击放大预览').click();
@@ -272,7 +325,12 @@ async function suite(app, start) {
   console.log('PASS theme, sidebar, workbench reorder, undo, redo, blank detection, selection and export');
 
   await nav('普通拆分');
-  await choose(button('添加 PDF 文件'), sample('01-front.pdf'));
+  await choose(page.locator('.empty-drop-trigger:visible'), sample('01-front.pdf'));
+  await text('01-front_part3.pdf'); // auto-preview after validation, without a manual click
+  await page.locator('#split-prefix').fill('单据-');
+  await text('单据-01-front_part3.pdf');
+  await page.locator('#split-prefix').fill('');
+  await text('01-front_part3.pdf');
   await page.getByText('01-front.pdf', { exact: true }).first().waitFor({ state: 'attached' });
   await choose(button('选择输出目录'), out);
   await picked('split-output', out);
@@ -283,14 +341,34 @@ async function suite(app, start) {
   await button('开始拆分').click();
   await text(/拆分完成.*成功 1/);
   await checkFiles('01-front_part', 3);
-  console.log('PASS split plan and all three real files');
+  await button('打开输出文件夹').waitFor();
+  await text(/共 3 份/);
+  console.log('PASS auto-preview, prefix edits, split plan and all three real files');
 
   await nav('重命名');
   const note = sample('合同.txt');
   const renamed = sample('合同-测试.txt');
   fs.writeFileSync(note, '测试内容');
-  await choose(button('添加文件'), note);
+  await choose(page.locator('.empty-drop-trigger:visible'), note);
+  await page.locator('.toast-item:visible').filter({ hasText: '已添加 1 个文件' }).first().waitFor();
+  // A notification must not intercept a right-side rule tab while it is visible.
+  const customTab = page.getByRole('tab', { name: '自定义', exact: true });
+  assert.ok(await customTab.evaluate(node => {
+    const box = node.getBoundingClientRect();
+    return node.contains(document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2));
+  }));
   await page.getByPlaceholder('插入字符', { exact: true }).fill('-测试');
+  await text('合同-测试.txt');
+  await page.getByRole('tab', { name: '替换', exact: true }).click();
+  await page.getByLabel('查找文字', { exact: true }).fill('测试');
+  await page.getByLabel('替换后的文字', { exact: true }).fill('已改');
+  await text('合同-已改.txt');
+  await button('前移替换文字规则').click();
+  await text('合同-测试.txt');
+  assert.equal(await button('前移替换文字规则').isDisabled(), true);
+  await button('后移替换文字规则').click();
+  await text('合同-已改.txt');
+  await button('后移插入字符规则').click();
   await text('合同-测试.txt');
   await snap('04-rename');
   await button('开始重命名').click();
@@ -299,7 +377,7 @@ async function suite(app, start) {
   await button('确认撤销').click();
   await onDisk(() => fs.existsSync(note) && !fs.existsSync(renamed), 'restore file');
   assert.equal(fs.readFileSync(note, 'utf8'), '测试内容');
-  console.log('PASS in-place rename, confirmation and undo');
+  console.log('PASS rename rule order, preview, in-place rename, confirmation and undo');
 
   await scanFlow(app);
   await nav('任务中心');

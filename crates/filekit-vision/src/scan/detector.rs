@@ -2,6 +2,7 @@
 //! page or short-circuit evaluation for a document scan.
 use super::{
     flag, gray,
+    pipeline::Schedule,
     plan::Plan,
     reference,
     region::{PageView, Selection},
@@ -11,27 +12,35 @@ use crate::{
     accelerator::Gpu, extract_orb, is_feature_match, match_orb_ransac, match_qr_texts, qr, stamp,
     OrbKeypoint, QrScanCache,
 };
-use filekit_core::{
-    budget::{check_memory, MIB},
-    scan_types::{DetectorKind as Kind, MarkerHit as Hit},
-};
+use filekit_core::scan_types::{DetectorKind as Kind, MarkerHit as Hit, SuspectReason};
 use filekit_pdf::{error, Job, Result};
 use image::RgbImage;
 use serde_json::{json, Value};
-use std::time::Instant;
+use std::{sync::Arc, time::Instant};
+
+pub(super) struct Completed {
+    result: PageResult,
+    stats: Stats,
+    cache: QrScanCache,
+}
 
 pub(super) struct Detector<'a> {
     pub plan: Plan<'a>,
     opts: &'a Value,
-    ref_features: Vec<OrbKeypoint>,
+    ref_features: Arc<[OrbKeypoint]>,
     region: Option<Selection>,
     cache: QrScanCache,
     pub stats: Stats,
-    pool: rayon::ThreadPool,
-    gpu: Option<Gpu>,
+    pub pool: Arc<rayon::ThreadPool>,
+    gpu: Option<Arc<Gpu>>,
 }
 impl<'a> Detector<'a> {
-    pub(super) fn new(p: &'a Value, source: &filekit_pdf::Source, job: &Job<'_>) -> Result<Self> {
+    pub(super) fn new(
+        p: &'a Value,
+        source: &filekit_pdf::Source,
+        job: &Job<'_>,
+        count: usize,
+    ) -> Result<Self> {
         let o = &p["options"];
         let plan = Plan::new(o)?;
         let path = p["reference_image_path"].as_str().unwrap_or_default();
@@ -42,24 +51,9 @@ impl<'a> Detector<'a> {
                 "特征匹配需要参考文件，请选择参考文件或关闭特征匹配"
             }));
         }
-        let gpu = if o["enable_gpu"] == true {
-            Gpu::new()
-        } else {
-            None
-        };
-        let gpu_fallback = o["enable_gpu"] == true && gpu.is_none();
-        if gpu_fallback {
-            job.events.log("OpenCL 不可用，已切换至 CPU 处理");
-        }
-        if gpu.is_some() {
-            job.events
-                .log("OpenCL 已启用，使用 GPU 处理灰度转换和印章形态学运算");
-        }
-        let threads = if o["enable_multithread"] == true {
-            std::thread::available_parallelism().map_or(2, |n| n.get().min(8))
-        } else {
-            1
-        };
+        let schedule = Schedule::new(o, &plan, count)?;
+        let gpu = schedule.gpu.then(|| Gpu::new(schedule.mode != "custom"));
+        let threads = schedule.threads;
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(threads)
             .build()
@@ -69,13 +63,25 @@ impl<'a> Detector<'a> {
         if !path.is_empty() && (plan.feature || plan.roi.is_some()) {
             let current = (p["pdf_path"].as_str() == Some(path)).then_some(source);
             let expected = super::expected_signature(&p["reference_signature"])?;
-            let (img, _) = reference(path, &o["reference_page_index"], current, expected, job)?;
+            let dpi = if plan.feature {
+                plan.dpi
+            } else {
+                super::PREVIEW_DPI
+            };
+            let template = reference(
+                path,
+                &o["reference_page_index"],
+                current,
+                expected,
+                dpi,
+                job,
+            )?;
             region = plan
                 .roi
-                .map(|r| Selection::new(r, img.dimensions(), plan.strict_roi))
+                .map(|r| Selection::new(r, template.preview_size, plan.strict_roi))
                 .transpose()?;
             if plan.feature {
-                let selected = PageView::new(&img, region, false)?;
+                let selected = PageView::new(&template.image, region, false)?;
                 ref_features = pool
                     .install(|| extract_orb(&gray(&selected.image, gpu.as_ref()), plan.nfeatures));
             }
@@ -95,16 +101,82 @@ impl<'a> Detector<'a> {
             plan,
             opts: o,
             region,
-            ref_features,
+            ref_features: ref_features.into(),
             cache: QrScanCache::new(),
             stats: Stats {
+                performance_mode: schedule.mode,
+                pipeline_depth: schedule.depth,
+                gpu_requested: schedule.gpu && schedule.mode == "custom",
                 threads,
-                gpu_fallback,
                 ..Stats::default()
             },
-            pool,
-            gpu,
+            pool: Arc::new(pool),
+            gpu: gpu.map(Arc::new),
         })
+    }
+
+    /// Each page starts with the last committed position as a hint. A miss
+    /// in that position still goes through normal full-region detection.
+    pub(super) fn worker(&self) -> Self {
+        Self {
+            plan: self.plan,
+            opts: self.opts,
+            ref_features: Arc::clone(&self.ref_features),
+            region: self.region,
+            cache: QrScanCache {
+                bbox: self.cache.bbox,
+                variant: self.cache.variant.clone(),
+                ..Default::default()
+            },
+            stats: Stats::default(),
+            pool: Arc::clone(&self.pool),
+            gpu: self.gpu.clone(),
+        }
+    }
+
+    pub(super) fn evaluate(
+        mut self,
+        img: RgbImage,
+        draw: impl FnMut(usize) -> Result<RgbImage>,
+        job: &Job<'_>,
+    ) -> Result<Completed> {
+        let result = self.probe(img, draw, job, false)?;
+        Ok(Completed {
+            result,
+            stats: self.stats,
+            cache: self.cache,
+        })
+    }
+
+    pub(super) fn accept(&mut self, page: Completed, job: &Job<'_>) -> PageResult {
+        // Multiple pages can share one seed. Apply only this page's change
+        // and advance the miss counter exactly once, in document order.
+        if page.cache.hits > 0 {
+            self.cache.hits += 1;
+            self.cache.misses = 0;
+            self.cache.bbox = page.cache.bbox;
+            self.cache.variant = page.cache.variant;
+        } else if page.cache.misses > 0 {
+            qr::update_cache_on_miss(&mut Some(&mut self.cache));
+        }
+        self.stats.add_page(page.stats);
+        self.gpu_status(job);
+        page.result
+    }
+
+    pub(super) fn gpu_status(&mut self, job: &Job<'_>) {
+        if let Some(g) = &self.gpu {
+            self.stats.gpu_requested |= g.attempted();
+            let passes = g.passes();
+            if self.stats.gpu_passes == 0 && passes > 0 {
+                job.events.log("已使用 OpenCL 加速图像处理");
+            }
+            self.stats.gpu_passes = passes;
+            if !self.stats.gpu_fallback && g.failed() {
+                self.stats.gpu_fallback = true;
+                job.events.log("OpenCL 不可用或运算失败，已改用 CPU 处理");
+            }
+        }
     }
 
     fn qr_match(
@@ -113,10 +185,44 @@ impl<'a> Detector<'a> {
         draw: &mut impl FnMut(usize) -> Result<RgbImage>,
         job: &Job<'_>,
     ) -> Result<(Value, Option<Hit>)> {
+        if self.plan.qr_precheck {
+            let start = Instant::now();
+            let screen = self.pool.install(|| {
+                qr::screen(
+                    target.gray(self.gpu.as_deref()),
+                    (!self.plan.no_decode).then_some(self.plan.qr_text),
+                )
+            });
+            self.stats.qr_precheck_seconds += start.elapsed().as_secs_f64();
+            self.stats.qr_precheck_pages += 1;
+            if matches!(screen, qr::Screen::Clear) {
+                self.stats.qr_rejected_pages += 1;
+                qr::update_cache_on_miss(&mut Some(&mut self.cache));
+                return Ok((
+                    json!({
+                        "present":false, "infos":[], "decoded":false, "variant":"precheck"
+                    }),
+                    None,
+                ));
+            }
+            if let qr::Screen::Decoded(detected) = screen {
+                self.stats.qr_precheck_hits += 1;
+                qr::update_cache_on_hit(&mut Some(&mut self.cache), &detected);
+                let hit = Hit {
+                    kind: Kind::Qrcode,
+                    bbox: detected.bbox.and_then(|bbox| target.normalized_box(bbox)),
+                };
+                let mut diagnostic = json!(detected);
+                diagnostic["present"] = json!(true);
+                diagnostic["decoded"] = json!(true);
+                diagnostic["dpi"] = json!(self.plan.dpi);
+                return Ok((diagnostic, Some(hit)));
+            }
+        }
         if self.plan.no_decode {
             let candidate = self
                 .pool
-                .install(|| qr::confidence(gray(&target.image, self.gpu.as_ref())));
+                .install(|| qr::confidence(target.gray(self.gpu.as_deref())));
             let hit = candidate.present.then(|| Hit {
                 kind: Kind::Qrcode,
                 bbox: candidate.bbox.and_then(|bbox| target.normalized_box(bbox)),
@@ -129,17 +235,12 @@ impl<'a> Detector<'a> {
                 hit,
             ));
         }
-        let retry_dpis = match self.plan.dpi {
-            0..200 => [200, 220],
-            200 => [220, 180],
-            _ => [200, 180],
-        };
         let mut diagnostic = Value::Null;
         let prior_misses = self.cache.misses;
         let prior_bbox = self.cache.bbox;
         let prior_variant = self.cache.variant.clone();
         for (attempt, dpi) in std::iter::once(self.plan.dpi)
-            .chain(retry_dpis.into_iter().take(self.plan.retries))
+            .chain(self.plan.retry_dpis())
             .enumerate()
         {
             job.ctl.check()?;
@@ -159,13 +260,12 @@ impl<'a> Detector<'a> {
                 &fallback
             };
             let detected = self.pool.install(|| {
-                qr::detect_with_gray(
-                    &page.image,
+                qr::detect_gray(
+                    page.gray(self.gpu.as_deref()),
                     self.plan.qr_attempts,
                     self.plan.qr_text,
                     Some(&mut self.cache),
                     Some(job.ctl),
-                    |img| gray(img, self.gpu.as_ref()),
                 )
             });
             let decoded = !detected.infos.is_empty();
@@ -210,15 +310,13 @@ impl<'a> Detector<'a> {
 
     pub(super) fn probe(
         &mut self,
+        img: RgbImage,
         mut draw: impl FnMut(usize) -> Result<RgbImage>,
         job: &Job<'_>,
         detailed: bool,
     ) -> Result<PageResult> {
         let start = Instant::now();
-        let img = draw(self.plan.dpi)?;
-        self.stats.render_seconds += start.elapsed().as_secs_f64();
-        let page_area = img.width() as f64 * img.height() as f64;
-        check_memory(page_area as u64 * 32 + 32 * MIB, None)?;
+        job.ctl.check()?;
         let allow_margin = self.plan.stamp || self.plan.qr;
         let view = PageView::new(&img, self.region, allow_margin)?;
         self.stats.roi_clip_pages += usize::from(self.region.is_some());
@@ -237,12 +335,16 @@ impl<'a> Detector<'a> {
         let mut qr = skipped(self.plan.qr);
         let mut feature = skipped(self.plan.feature);
         let mut hits = Vec::new();
+        let mut stamp_edge = None;
+        let mut feature_edge = None;
         if self.plan.stamp {
             let stamp_start = Instant::now();
+            let area = img.width() as f64 * img.height() as f64;
             let stats = self.pool.install(|| {
-                stamp::detect_accelerated(&view.image, Some(page_area), self.gpu.as_ref())
+                stamp::detect_accelerated(&view.image, Some(area), self.gpu.as_deref())
             });
             self.stats.stamp_seconds += stamp_start.elapsed().as_secs_f64();
+            stamp_edge = stats.review.map(|reason| (stats.present, reason));
             if stats.present {
                 self.stats.stamp_hits += 1;
                 hits.push(Hit {
@@ -258,15 +360,8 @@ impl<'a> Detector<'a> {
 
         // In "any" mode stop at the first hit. In "all" mode stop at a miss,
         // except in the single-page probe where every selected test is useful.
-        let proceed = |count: usize, previous: usize| {
-            if all {
-                detailed || count == previous
-            } else {
-                count == 0
-            }
-        };
         let previous = usize::from(self.plan.stamp);
-        if self.plan.qr && proceed(hits.len(), previous) {
+        if self.plan.qr && self.plan.proceed(hits.len(), previous, detailed) {
             job.ctl.check()?;
             let qr_start = Instant::now();
             let (result, hit) = self.qr_match(&view, &mut draw, job)?;
@@ -279,7 +374,11 @@ impl<'a> Detector<'a> {
             }
         }
         job.ctl.check()?;
-        if self.plan.feature && proceed(hits.len(), previous + usize::from(self.plan.qr)) {
+        if self.plan.feature
+            && self
+                .plan
+                .proceed(hits.len(), previous + usize::from(self.plan.qr), detailed)
+        {
             if self.ref_features.is_empty() {
                 feature["skipped_reason"] = json!("未提供参考文件或参考特征不足");
             } else {
@@ -298,18 +397,29 @@ impl<'a> Detector<'a> {
                     .clamp(0.1, 50.);
                 let matched = self.pool.install(|| {
                     let features =
-                        extract_orb(&gray(&target.image, self.gpu.as_ref()), self.plan.nfeatures);
+                        extract_orb(target.gray(self.gpu.as_deref()), self.plan.nfeatures);
                     match_orb_ransac(&self.ref_features, &features, ratio, threshold)
                 });
-                let hit = is_feature_match(
-                    &matched,
-                    self.plan.min_matches,
-                    self.opts["min_inlier_ratio"]
-                        .as_f64()
-                        .unwrap_or(0.45)
-                        .clamp(0.01, 1.),
-                    flag(self.opts, "feature_strict", true),
-                );
+                let min_ratio = self.opts["min_inlier_ratio"]
+                    .as_f64()
+                    .unwrap_or(0.45)
+                    .clamp(0.01, 1.);
+                let strict = flag(self.opts, "feature_strict", true);
+                let min = self.plan.min_matches;
+                let hit = is_feature_match(&matched, min, min_ratio, strict);
+                // Only suggest review if a one-inlier or three percentage
+                // point change would flip this test. Keep geometry checks.
+                let nearby = if hit {
+                    is_feature_match(&matched, min + 1, (min_ratio + 0.03).min(1.), strict)
+                } else {
+                    is_feature_match(
+                        &matched,
+                        min.saturating_sub(1),
+                        (min_ratio - 0.03).max(0.),
+                        strict,
+                    )
+                };
+                feature_edge = (hit != nearby).then_some(hit);
                 self.stats.feature_seconds += start.elapsed().as_secs_f64();
                 feature = json!(matched);
                 feature["executed"] = json!(true);
@@ -326,14 +436,6 @@ impl<'a> Detector<'a> {
             }
         }
         job.ctl.check()?;
-        if let Some(g) = &self.gpu {
-            self.stats.gpu_passes = g.passes();
-            if !self.stats.gpu_fallback && g.failed() {
-                self.stats.gpu_fallback = true;
-                job.events
-                    .log("OpenCL 运算失败，当前页及后续页面改用 CPU 处理");
-            }
-        }
         self.stats.pages_scanned += 1;
         self.stats.page_scan_seconds += start.elapsed().as_secs_f64();
         let marked = self.plan.marked(hits.len());
@@ -360,8 +462,19 @@ impl<'a> Detector<'a> {
         } else {
             "未命中".to_owned()
         };
+        // A different, strongly positive detector in "any" mode supersedes
+        // a near miss. A readable but unrelated QR is never an undecoded QR.
+        let suspect =
+            if !marked && !self.plan.no_decode && qr["present"] == true && qr["decoded"] == false {
+                Some(SuspectReason::QrUndecoded)
+            } else if feature_edge == Some(marked) {
+                Some(SuspectReason::FeatureBorderline)
+            } else {
+                stamp_edge.and_then(|(hit, reason)| (hit == marked).then_some(reason))
+            };
         Ok(PageResult {
             marked,
+            suspect,
             reason,
             hits,
             qr,

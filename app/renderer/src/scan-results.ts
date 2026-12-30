@@ -1,4 +1,26 @@
-import type { OcrStatus, ScanMarkerEvidence } from "../../shared/api-types";
+import type { OcrStatus, ScanMarkerEvidence, ScanSuspectPage } from "../../shared/api-types";
+
+export const suspectLabels: Record<ScanSuspectPage["reason"], string> = {
+  qr_undecoded: "二维码未解出",
+  stamp_borderline: "印章接近阈值",
+  stamp_weak: "疑似淡章或细小章",
+  stamp_frame: "印章或矩形红框",
+  feature_borderline: "特征接近阈值",
+};
+
+// Keep hints independent of the editable markers. Drop extra properties
+// before passing these records to the workspace or a text report.
+function normalizeSuspects(items: unknown, total: number): ScanSuspectPage[] | undefined {
+  if (!Array.isArray(items) || !Number.isSafeInteger(total) || items.length > total) return;
+  const pages: ScanSuspectPage[] = [];
+  for (const item of items) {
+    if (!item || !Number.isSafeInteger(item.page_index) || item.page_index < 0 ||
+        item.page_index >= total || item.page_index <= (pages.at(-1)?.page_index ?? -1) ||
+        typeof item.reason !== "string" || !Object.hasOwn(suspectLabels, item.reason)) continue;
+    pages.push({ page_index: item.page_index, reason: item.reason });
+  }
+  return pages;
+}
 
 export type ScanSegment = {
   index: number; start_page: number; end_page: number; page_count: number;
@@ -6,6 +28,7 @@ export type ScanSegment = {
 };
 export type ScanSplitTaskResult = {
   marker_evidence?: ScanMarkerEvidence[];
+  suspect_pages?: ScanSuspectPage[];
   ocr?: OcrStatus;
   output_files: string[]; marker_pages: number[]; total_pages: number;
   suspect_segments: ScanSegment[]; warnings: string[]; error: string;
@@ -24,6 +47,7 @@ export function normalizeScanSplitResult(payload: unknown): ScanSplitTaskResult 
   return {
     output_files: Array.isArray(value.output_files) ? value.output_files.map(String) : [],
     marker_pages: Array.isArray(value.marker_pages) ? value.marker_pages.map(Number) : [],
+    suspect_pages: normalizeSuspects(value.suspect_pages, Number(value.total_pages)),
     marker_evidence: Array.isArray(value.marker_evidence) ? value.marker_evidence.filter(
       (item) => item && Number.isSafeInteger(item.page_index) && Array.isArray(item.hits)
     ) : undefined,
@@ -41,6 +65,7 @@ export type ScanReportInput = {
   outputFiles: string[];
   totalPages: number;
   markerPages: number[];
+  suspectPages?: ScanSuspectPage[];
   error?: string;
   warnings?: string[];
   suspectSegments?: ScanSegment[];
@@ -55,6 +80,7 @@ export function formatScanReport(report: ScanReportInput): string {
     `标记页：${report.markerPages.map((p) => p + 1).join(", ") || "无"}`,
     ...(report.error ? [`写入失败：${report.error}`] : []),
     ...(report.warnings || []),
+    ...(report.suspectPages || []).map(p => `扫描疑似页 · 第 ${p.page_index + 1} 页 · ${suspectLabels[p.reason]}`),
     ...(report.suspectSegments || []).map((segment) => {
       const label = segment.reason === "short" ? "疑似误拆" : "疑似漏检";
       return `${label}：第 ${segment.index} 段，第 ${segment.start_page}-${segment.end_page} 页，共 ${segment.page_count} 页`;

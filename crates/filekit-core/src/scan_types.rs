@@ -1,6 +1,42 @@
 //! Scan review metadata shared by the worker and persisted workspaces.
-//! Only detector names and page-relative geometry belong in these records.
+//! Only page numbers, bounded reason codes and geometry belong in these records.
 use serde::{Deserialize, Serialize};
+
+/// Advisory only. Neither the checkpoint nor an editable review contains the
+/// decoded content of the barcode. A hint never creates a split by itself.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SuspectReason {
+    QrUndecoded,
+    StampBorderline,
+    StampWeak,
+    StampFrame,
+    FeatureBorderline,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SuspectPage {
+    pub page_index: usize,
+    pub reason: SuspectReason,
+}
+
+/// Older checkpoints have no hints. New records must be monotonic, with
+/// at most one hint per scanned page, including across incremental writes.
+pub fn read_suspects<'de>(
+    raw: impl serde::Deserializer<'de>,
+    range: std::ops::Range<usize>,
+) -> Option<Vec<SuspectPage>> {
+    let pages = Option::<Vec<SuspectPage>>::deserialize(raw)
+        .ok()?
+        .unwrap_or_default();
+    (pages.len() <= range.len()
+        && pages.iter().all(|p| range.contains(&p.page_index))
+        && pages
+            .windows(2)
+            .all(|pair| pair[0].page_index < pair[1].page_index))
+    .then_some(pages)
+}
 
 /// Pages in a reviewed export must cover the source exactly once and in
 /// order, except for the explicitly excluded markers. Validate in one pass

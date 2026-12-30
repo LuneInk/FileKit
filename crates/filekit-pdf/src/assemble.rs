@@ -18,10 +18,32 @@ pub struct Assembler {
     form_defaults: Dictionary,
     sources: usize,
 }
+
+/// One immutable page tree per input. Output object IDs and copied objects
+/// still belong to the individual Assembler, never to a previous segment.
+pub struct IndexedDocument<'a> {
+    doc: &'a Document,
+    pages: Vec<ObjectId>,
+    ids: HashSet<ObjectId>,
+    outlines: Vec<(usize, String, usize)>,
+}
+
+impl<'a> IndexedDocument<'a> {
+    pub fn new(doc: &'a Document) -> Self {
+        let pages: Vec<_> = doc.get_pages().into_values().collect();
+        Self {
+            ids: pages.iter().copied().collect(),
+            outlines: read_bookmarks(doc, &pages),
+            doc,
+            pages,
+        }
+    }
+}
+
 struct Import<'a> {
     doc: &'a Document,
     out: &'a mut Document,
-    pages: HashSet<ObjectId>,
+    pages: &'a HashSet<ObjectId>,
     mapped: HashMap<ObjectId, ObjectId>,
     pending: Vec<(ObjectId, ObjectId)>,
 }
@@ -244,11 +266,16 @@ fn resolve_destination(doc: &Document, v: &Object) -> Option<Vec<Object>> {
 }
 
 pub fn bookmarks(doc: &Document) -> Vec<(usize, String, usize)> {
+    read_bookmarks(doc, &doc.get_pages().into_values().collect::<Vec<_>>())
+}
+
+fn read_bookmarks(doc: &Document, index: &[ObjectId]) -> Vec<(usize, String, usize)> {
     let mut marks = Vec::new();
-    let pages: HashMap<_, _> = doc
-        .get_pages()
-        .into_iter()
-        .map(|(n, id)| (id, n as usize))
+    let pages: HashMap<_, _> = index
+        .iter()
+        .copied()
+        .enumerate()
+        .map(|(n, id)| (id, n + 1))
         .collect();
     let mut stack = vec![];
     let mut seen = HashSet::new();
@@ -321,11 +348,21 @@ impl Assembler {
         selection: &[Selection],
         ctl: &dyn CancelCheck,
     ) -> Result<()> {
-        let pages: Vec<_> = src.get_pages().into_values().collect();
+        self.import_indexed(&IndexedDocument::new(src), selection, ctl)
+    }
+
+    pub fn import_indexed(
+        &mut self,
+        source: &IndexedDocument<'_>,
+        selection: &[Selection],
+        ctl: &dyn CancelCheck,
+    ) -> Result<()> {
+        let src = source.doc;
+        let pages = &source.pages;
         let mut imp = Import {
             doc: src,
             out: &mut self.doc,
-            pages: pages.iter().copied().collect(),
+            pages: &source.ids,
             mapped: HashMap::new(),
             pending: vec![],
         };
@@ -351,12 +388,12 @@ impl Assembler {
             }
         }
         let mut stack = Vec::new();
-        for (level, title, n) in bookmarks(src) {
+        for &(level, ref title, n) in &source.outlines {
             if let Some(&target) = pages.get(n - 1).and_then(|id| imp.mapped.get(id)) {
                 let effective = level.min(stack.len() + 1);
                 stack.truncate(effective.saturating_sub(1));
                 stack.push(imp.out.add_bookmark(
-                    Bookmark::new(title, [0.; 3], 0, target),
+                    Bookmark::new(title.clone(), [0.; 3], 0, target),
                     stack.last().copied(),
                 ));
             }

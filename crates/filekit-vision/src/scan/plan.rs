@@ -15,6 +15,7 @@ fn opt_u64(o: &Value, key: &str, default: u64) -> u64 {
         .unwrap_or(default)
 }
 
+#[derive(Clone, Copy)]
 pub(super) struct Plan<'a> {
     pub mode: &'a str,
     pub stamp: bool,
@@ -28,6 +29,7 @@ pub(super) struct Plan<'a> {
     pub dpi: usize,
     pub qr_text: &'a str,
     pub no_decode: bool,
+    pub qr_precheck: bool,
     pub qr_attempts: u32,
     pub retries: usize,
     pub skip_pages: usize,
@@ -36,6 +38,21 @@ pub(super) struct Plan<'a> {
 }
 
 impl<'a> Plan<'a> {
+    pub(super) fn retry_dpis(self) -> impl Iterator<Item = usize> {
+        let retries = if self.qr && !self.no_decode {
+            self.retries
+        } else {
+            0
+        };
+        match self.dpi {
+            0..200 => [200, 220],
+            200 => [220, 180],
+            _ => [200, 180],
+        }
+        .into_iter()
+        .take(retries)
+    }
+
     pub(super) fn new(o: &'a Value) -> Result<Self> {
         // Invalid settings must not silently broaden a scan (e.g. malformed
         // "all" becoming "any", or a missing region flag becoming full-page).
@@ -49,6 +66,7 @@ impl<'a> Plan<'a> {
             "qrcode_use_roi",
             "roi_strict",
             "qrcode_no_decode",
+            "qrcode_precheck",
             "auto_detect_qrcode",
             "auto_detect_stamp",
             "auto_detect_feature",
@@ -62,7 +80,12 @@ impl<'a> Plan<'a> {
                 )));
             }
         }
-        for key in ["detection_mode", "auto_match", "qrcode_text_contains"] {
+        for key in [
+            "detection_mode",
+            "auto_match",
+            "qrcode_text_contains",
+            "performance_mode",
+        ] {
             if !o[key].is_null() && !o[key].is_string() {
                 return Err(error(format!("扫描参数 {key} 必须为文本，请检查识别方案")));
             }
@@ -112,6 +135,7 @@ impl<'a> Plan<'a> {
             dpi: opt_u64(o, "dpi", 180).clamp(72, 600) as usize,
             qr_text,
             no_decode,
+            qr_precheck: o["qrcode_precheck"] == true,
             qr_attempts: opt_u64(o, "qrcode_max_attempts", 144).clamp(12, 144) as u32,
             retries: opt_u64(o, "qrcode_dpi_retries", 2).min(if mode == "auto" { 1 } else { 2 })
                 as usize,
@@ -132,6 +156,14 @@ impl<'a> Plan<'a> {
             hit_count > 0
         }
     }
+
+    pub(super) fn proceed(&self, hits: usize, previous: usize, detailed: bool) -> bool {
+        if self.require_all {
+            detailed || hits == previous
+        } else {
+            hits == 0
+        }
+    }
 }
 
 #[cfg(test)]
@@ -149,6 +181,8 @@ mod tests {
             json!({"min_segment_pages":0.25}),
             json!({"max_segment_pages":"nine"}),
             json!({"enable_multithread":1}),
+            json!({"performance_mode":true}),
+            json!({"qrcode_precheck":"yes"}),
             json!({"roi_strict":0}),
             json!({"qrcode_text_contains":42}),
             json!({"detection_mode":"auto", "auto_match":true}),

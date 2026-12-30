@@ -2,6 +2,7 @@
 //! detector rules and coordinate handling are isolated in child modules.
 mod detector;
 mod evidence;
+mod pipeline;
 mod plan;
 mod region;
 
@@ -9,11 +10,11 @@ use self::{detector::Detector, region::Selection};
 use crate::{accelerator::Gpu, render_reference_preview_png, rgb_to_gray};
 use filekit_core::{
     path_utils::safe_output_name,
-    scan_types::{MarkerEvidence, MarkerHit},
+    scan_types::{read_suspects, MarkerEvidence, MarkerHit, SuspectPage, SuspectReason},
 };
 use filekit_pdf::{
     error, integer, number,
-    source::{read_snapshot, render},
+    source::{read_snapshot, render_scan, render_size, verify_reference},
     split::save_range,
     Job, Result, Source, MAX_SOURCE_PAGES,
 };
@@ -40,13 +41,22 @@ fn expected_signature(value: &Value) -> Result<Option<&str>> {
     }
 }
 
+const PREVIEW_DPI: usize = 180;
+
+struct Reference {
+    image: RgbImage,
+    signature: String,
+    preview_size: (u32, u32),
+}
+
 fn reference(
     path: &str,
     index: &Value,
     current: Option<&Source>,
     expected: Option<&str>,
+    dpi: usize,
     job: &Job<'_>,
-) -> Result<(RgbImage, String)> {
+) -> Result<Reference> {
     if path.is_empty() {
         return Err(error("请先选择参考文件"));
     }
@@ -62,7 +72,7 @@ fn reference(
                 source
             }
             None => {
-                separate = Source::open(path, expected, job.guard, job.ctl)?;
+                separate = Source::open_scan(path, expected, job.guard, job.ctl)?;
                 &separate
             }
         };
@@ -73,7 +83,14 @@ fn reference(
         };
         let doc = src.document()?;
         let page = doc.pages().get(index as i32).map_err(error)?;
-        return Ok((render(&page, 180, None)?, src.signature.clone()));
+        // ROI coordinates use preview pixels. Compare PDF features at the
+        // requested scan DPI so even the reference page can match itself.
+        let (w, h) = render_size(&page, PREVIEW_DPI, None)?;
+        return Ok(Reference {
+            image: render_scan(&page, dpi)?,
+            signature: src.signature.clone(),
+            preview_size: (w as u32, h as u32),
+        });
     }
     if !index.is_null() && index.as_u64() != Some(0) {
         return Err(error("图片参考仅支持首页，请重新选择参考文件"));
@@ -86,7 +103,12 @@ fn reference(
         }
         Ok(())
     })?;
-    Ok((image.ok_or_else(|| error("参考文件没有图像"))?, signature))
+    let image = image.ok_or_else(|| error("参考文件没有图像"))?;
+    Ok(Reference {
+        preview_size: image.dimensions(),
+        image,
+        signature,
+    })
 }
 
 pub fn preview(p: &Value, job: &Job<'_>) -> Result<Value> {
@@ -94,10 +116,21 @@ pub fn preview(p: &Value, job: &Job<'_>) -> Result<Value> {
     let expected = expected_signature(&p["reference_signature"])?;
     if p["verify_only"] == true {
         let expected = expected.ok_or_else(|| error("缺少参考文件快照，请重新选择"))?;
-        let (_, signature) = read_snapshot(path, Some(expected), job.guard, job.ctl)?;
-        return Ok(json!({"ok":true,"reference_signature":signature}));
+        verify_reference(path, expected, job.guard, job.ctl)?;
+        return Ok(json!({"ok":true,"reference_signature":expected}));
     }
-    let (img, signature) = reference(path, &p["reference_page_index"], None, expected, job)?;
+    let Reference {
+        image: img,
+        signature,
+        ..
+    } = reference(
+        path,
+        &p["reference_page_index"],
+        None,
+        expected,
+        PREVIEW_DPI,
+        job,
+    )?;
     let n = p
         .get("nfeatures")
         .and_then(|v| {
@@ -137,6 +170,10 @@ pub fn preview(p: &Value, job: &Job<'_>) -> Result<Value> {
 
 #[derive(Default, Serialize)]
 struct Stats {
+    performance_mode: &'static str,
+    pipeline_depth: usize,
+    peak_in_flight: usize,
+    gpu_requested: bool,
     gpu_passes: usize,
     gpu_fallback: bool,
     threads: usize,
@@ -145,6 +182,10 @@ struct Stats {
     markers_found: usize,
     stamp_hits: usize,
     qr_hits: usize,
+    qr_precheck_pages: usize,
+    qr_precheck_hits: usize,
+    qr_rejected_pages: usize,
+    qr_precheck_seconds: f64,
     feature_hits: usize,
     scan_seconds: f64,
     page_scan_seconds: f64,
@@ -163,8 +204,31 @@ struct Stats {
     dpi_fallback_hits: usize,
 }
 
+impl Stats {
+    fn add_page(&mut self, page: Self) {
+        self.pages_scanned += page.pages_scanned;
+        self.stamp_hits += page.stamp_hits;
+        self.qr_hits += page.qr_hits;
+        self.qr_precheck_pages += page.qr_precheck_pages;
+        self.qr_precheck_hits += page.qr_precheck_hits;
+        self.qr_rejected_pages += page.qr_rejected_pages;
+        self.qr_precheck_seconds += page.qr_precheck_seconds;
+        self.feature_hits += page.feature_hits;
+        self.page_scan_seconds += page.page_scan_seconds;
+        self.qr_seconds += page.qr_seconds;
+        self.stamp_seconds += page.stamp_seconds;
+        self.feature_seconds += page.feature_seconds;
+        self.dpi_fallback_seconds += page.dpi_fallback_seconds;
+        self.roi_clip_pages += page.roi_clip_pages;
+        self.roi_clip_fallback_pages += page.roi_clip_fallback_pages;
+        self.dpi_fallback_attempts += page.dpi_fallback_attempts;
+        self.dpi_fallback_hits += page.dpi_fallback_hits;
+    }
+}
+
 struct PageResult {
     marked: bool,
+    suspect: Option<SuspectReason>,
     reason: String,
     hits: Vec<MarkerHit>,
     qr: Value,
@@ -203,8 +267,7 @@ pub fn run(method: &str, p: &Value, job: &Job<'_>) -> Result<Value> {
     } else {
         0
     };
-    let src = Source::open(path, expected, job.guard, job.ctl)?;
-    let mut detector = Detector::new(p, &src, job)?;
+    let src = Source::open_scan(path, expected, job.guard, job.ctl)?;
     let opts = &p["options"];
     let execute = method == "scan_split.execute_async";
     let total = if limit == 0 {
@@ -212,11 +275,19 @@ pub fn run(method: &str, p: &Value, job: &Job<'_>) -> Result<Value> {
     } else {
         src.count.min(limit)
     };
-    let pdf = src.document()?;
-    if method == "scan_split.probe_page" {
+    let probing = method == "scan_split.probe_page";
+    let mut detector = Detector::new(p, &src, job, if probing { 1 } else { total })?;
+    if probing {
+        let pdf = src.document()?;
         let i = number(&p["page_index"], 0, total - 1, "测试页索引")?;
         let page = pdf.pages().get(i as i32).map_err(error)?;
-        let probe = detector.probe(|dpi| render(&page, dpi, None), job, true)?;
+        let start = Instant::now();
+        let img = render_scan(&page, detector.plan.dpi)?;
+        detector.stats.render_seconds = start.elapsed().as_secs_f64();
+        detector.stats.peak_in_flight = 1;
+        let probe = detector.probe(img, |dpi| render_scan(&page, dpi), job, true)?;
+        detector.gpu_status(job);
+        detector.stats.page_scan_seconds += detector.stats.render_seconds;
         let t = started.elapsed().as_secs_f64();
         detector.stats.markers_found = usize::from(probe.marked);
         detector.stats.scan_seconds = t;
@@ -224,7 +295,7 @@ pub fn run(method: &str, p: &Value, job: &Job<'_>) -> Result<Value> {
         return Ok(json!({
             "page_index":i, "page_number":i+1, "total_pages":total,
             "detection_mode":detector.plan.mode, "marked":probe.marked,
-            "reason":probe.reason, "hits":probe.hits,
+            "reason":probe.reason, "hits":probe.hits, "suspect_reason":probe.suspect,
             "qrcode":probe.qr, "stamp":probe.stamp, "feature":probe.feature,
             "params":opts, "performance_stats":detector.stats,
         }));
@@ -232,6 +303,7 @@ pub fn run(method: &str, p: &Value, job: &Job<'_>) -> Result<Value> {
     let mut i = 0;
     let mut markers: Vec<usize> = vec![];
     let mut evidence = Vec::new();
+    let mut suspect_pages = Vec::new();
     if let Some(saved) = job.events.scan_resume() {
         // v1 persisted only complete scans. Journal::create verifies the original
         // input identities, method and parameters before promoting such a record.
@@ -249,13 +321,17 @@ pub fn run(method: &str, p: &Value, job: &Job<'_>) -> Result<Value> {
             return Err(error("扫描记录损坏"));
         }
         evidence = evidence::restore(&saved["marker_evidence"], &markers, total)?;
+        suspect_pages = read_suspects(&saved["suspect_pages"], 0..i)
+            .ok_or_else(|| error("疑似页记录无效，请重新扫描"))?;
     }
-    let mut checkpoint = (i, markers.len(), evidence.len());
-    let skip = detector.plan.skip_pages;
-    while i < total {
-        job.step("scanning", i, total)?;
-        let page = pdf.pages().get(i as i32).map_err(error)?;
-        let data = detector.probe(|dpi| render(&page, dpi, None), job, false)?;
+    let mut checkpoint = (i, markers.len(), evidence.len(), suspect_pages.len());
+    pipeline::scan(&mut detector, job, &src, i..total, |i, data, next| {
+        if let Some(reason) = data.suspect {
+            suspect_pages.push(SuspectPage {
+                page_index: i,
+                reason,
+            });
+        }
         if data.marked {
             markers.push(i);
             evidence.push(MarkerEvidence {
@@ -265,29 +341,26 @@ pub fn run(method: &str, p: &Value, job: &Job<'_>) -> Result<Value> {
             job.events
                 .log(&format!("第 {} 页命中{}", i + 1, data.reason));
         }
-        i += 1;
-        if data.marked {
-            detector.stats.pages_skipped += skip.min(total - i);
-            i = (i + skip).min(total);
-        }
         // Persist only the new markers. Rewriting the entire scan history on
         // every match grows quadratically on large batches of one-page forms.
-        if i == total || i - checkpoint.0 >= 8 {
+        if next == total || next - checkpoint.0 >= 8 {
             job.events.scan_progress(
-                i,
+                next,
                 total,
                 &json!({
-                    "next":i, "total":total, "signature":src.signature,
+                    "next":next, "total":total, "signature":src.signature,
                     "markers_delta":&markers[checkpoint.1..],
                     "marker_evidence_delta":&evidence[checkpoint.2..],
+                    "suspect_pages_delta":&suspect_pages[checkpoint.3..],
                 }),
             )?;
-            checkpoint = (i, markers.len(), evidence.len());
+            checkpoint = (next, markers.len(), evidence.len(), suspect_pages.len());
         }
-    }
+        Ok(())
+    })?;
     job.step("scanning", total, total)?;
-    drop(pdf);
     let stats = &mut detector.stats;
+    stats.page_scan_seconds += stats.render_seconds;
     stats.markers_found = markers.len();
     stats.scan_seconds = started.elapsed().as_secs_f64();
     stats.other_seconds = (stats.scan_seconds
@@ -358,6 +431,7 @@ pub fn run(method: &str, p: &Value, job: &Job<'_>) -> Result<Value> {
             let stem = input.file_stem().unwrap_or_default().to_string_lossy();
             let result = (|| -> Result<()> {
                 let doc = src.structure()?;
+                let doc = filekit_pdf::assemble::IndexedDocument::new(&doc);
                 for (idx, span) in groups.iter().enumerate() {
                     job.step("writing", idx, groups.len())?;
                     let name = safe_output_name(
@@ -398,7 +472,7 @@ pub fn run(method: &str, p: &Value, job: &Job<'_>) -> Result<Value> {
     Ok(
         json!({"total_pages":total,"file_signature":src.signature,"marker_pages":markers,"marker_evidence":evidence,"output_files":outputs,"warnings":warnings,
         "cancelled":cancelled,"error":failure,"failed_segments":failed,"pending_segments":pending,
-        "suspect_segments":suspects,"performance_stats":stats,"elapsed_ms":started.elapsed().as_millis()}),
+        "suspect_segments":suspects,"suspect_pages":suspect_pages,"performance_stats":stats,"elapsed_ms":started.elapsed().as_millis()}),
     )
 }
 

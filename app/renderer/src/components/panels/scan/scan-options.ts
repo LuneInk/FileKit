@@ -13,6 +13,14 @@ export const featurePresets = {
 
 export const modeNames = { auto: "自动识别", stamp: "印章", qrcode: "二维码", feature: "特征匹配" };
 export const recommendedDpi = { auto: 220, stamp: 220, qrcode: 200, feature: 180 };
+export const performanceModes = {
+  smart: "智能", eco: "节能", performance: "高性能", custom: "自定义",
+} satisfies Record<ScanForm["performance_mode"], string>;
+
+export function performanceLabel(mode: unknown) {
+  return typeof mode === "string" && Object.hasOwn(performanceModes, mode)
+    ? performanceModes[mode as ScanForm["performance_mode"]] : "";
+}
 
 export function defaultScanForm(): ScanForm {
   return {
@@ -28,6 +36,7 @@ export function defaultScanForm(): ScanForm {
     dpi: recommendedDpi.auto,
     qrcode_text_contains: "",
     qrcode_no_decode: false,
+    qrcode_precheck: true,
     qrcode_use_roi: false,
     reference_roi: null,
     reference_page_index: 0,
@@ -39,6 +48,7 @@ export function defaultScanForm(): ScanForm {
     exclude_marker_page: false,
     min_segment_pages: 0,
     max_segment_pages: 10,
+    performance_mode: "smart",
     enable_multithread: false,
     enable_gpu: false,
   };
@@ -70,6 +80,11 @@ export function readScanForm(raw: unknown): ScanForm {
   }
   if (typeof saved.detection_mode === "string" && Object.hasOwn(modeNames, saved.detection_mode)) {
     o.detection_mode = saved.detection_mode as ScanDetectionMode;
+  }
+  if (performanceLabel(saved.performance_mode)) {
+    o.performance_mode = saved.performance_mode as ScanForm["performance_mode"];
+  } else if (saved.enable_multithread === true || saved.enable_gpu === true) {
+    o.performance_mode = "custom";
   }
   o.auto_match = saved.auto_match === "all" ? "all" : "any";
   if (typeof saved.qrcode_use_roi !== "boolean" && saved.use_roi === true) o.qrcode_use_roi = true;
@@ -142,6 +157,9 @@ export function buildOptions(form: ScanForm, useMaximum: boolean): ScanSplitOpti
   return {
     ...o,
     auto_match: d.all ? "all" : "any",
+    enable_multithread: o.performance_mode === "custom" && o.enable_multithread,
+    enable_gpu: o.performance_mode === "custom" && o.enable_gpu,
+    qrcode_precheck: d.qr && o.qrcode_precheck,
     qrcode_no_decode: noDecode,
     qrcode_text_contains: d.qr && !noDecode ? o.qrcode_text_contains.trim() : "",
     qrcode_dpi_retries: noDecode ? 0 : Math.min(o.qrcode_dpi_retries, o.detection_mode === "auto" ? 1 : 2),

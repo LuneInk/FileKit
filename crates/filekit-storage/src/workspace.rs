@@ -3,7 +3,7 @@ use filekit_core::DesktopError;
 use filekit_security::{
     capture_document, relocate_document, validate_input_file, verify_identity, PathAuthorizer,
     PathKind, SavedIdentity, MAX_INPUT_PDF_FILE_SIZE, MAX_REFERENCE_IMAGE_FILE_SIZE,
-    REFERENCE_IMAGE_EXTENSIONS,
+    MAX_SCAN_PDF_FILE_SIZE, REFERENCE_IMAGE_EXTENSIONS,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -62,9 +62,11 @@ const OPTION_KEYS: &[&str] = &[
     "use_roi",
     "qrcode_use_roi",
     "qrcode_max_attempts",
+    "qrcode_precheck",
     "max_segment_pages",
     "enable_multithread",
     "enable_gpu",
+    "performance_mode",
     "auto_detect_stamp",
     "auto_detect_qrcode",
     "auto_detect_feature",
@@ -80,6 +82,14 @@ pub enum WorkspaceScope {
 }
 
 impl WorkspaceScope {
+    fn source_byte_limit(self, kind: &str) -> u64 {
+        match (self, kind) {
+            (Self::Scan, "pdf") => MAX_SCAN_PDF_FILE_SIZE,
+            (Self::Workbench, "pdf") => MAX_INPUT_PDF_FILE_SIZE,
+            _ => MAX_REFERENCE_IMAGE_FILE_SIZE,
+        }
+    }
+
     pub fn as_str(&self) -> &'static str {
         match self {
             WorkspaceScope::Workbench => "workbench",
@@ -246,7 +256,15 @@ fn validate_settings(
             continue;
         }
         if (key == "auto_match" && !matches!(val.as_str(), Some("any" | "all")))
-            || (key == "roi_strict" && !val.is_boolean())
+            || (key == "performance_mode"
+                && !matches!(
+                    val.as_str(),
+                    Some("smart" | "eco" | "performance" | "custom")
+                ))
+            || (matches!(
+                key.as_str(),
+                "roi_strict" | "qrcode_precheck" | "enable_multithread" | "enable_gpu"
+            ) && !val.is_boolean())
             || (matches!(key.as_str(), "min_segment_pages" | "max_segment_pages")
                 && !val.as_u64().is_some_and(|n| n <= 10_000))
         {
@@ -487,7 +505,11 @@ pub fn atomic_workspace_write(file: &Path, content: &str) -> Result<(), DesktopE
 
 pub trait WorkspaceHooks: Send + Sync + 'static {
     fn get_selection_generation(&self, source: &WorkspaceSource) -> Option<u64>;
-    fn capture(&self, source: &WorkspaceSource) -> Result<WorkspaceIdentity, DesktopError>;
+    fn capture(
+        &self,
+        scope: WorkspaceScope,
+        source: &WorkspaceSource,
+    ) -> Result<WorkspaceIdentity, DesktopError>;
     fn verify(
         &self,
         source: &WorkspaceSource,
@@ -495,20 +517,13 @@ pub trait WorkspaceHooks: Send + Sync + 'static {
     ) -> (String, Option<String>);
     fn relocate(
         &self,
+        scope: WorkspaceScope,
         source: &WorkspaceSource,
         identity: &WorkspaceIdentity,
         new_path: &str,
     ) -> Result<(WorkspaceSource, WorkspaceIdentity), DesktopError>;
     fn atomic_write(&self, path: &Path, content: &str) -> Result<(), DesktopError> {
         atomic_workspace_write(path, content)
-    }
-}
-
-fn source_byte_limit(source: &WorkspaceSource) -> u64 {
-    if source.kind == "pdf" {
-        MAX_INPUT_PDF_FILE_SIZE
-    } else {
-        MAX_REFERENCE_IMAGE_FILE_SIZE
     }
 }
 
@@ -527,14 +542,18 @@ impl WorkspaceHooks for ProductionWorkspaceHooks {
         self.authorizer.selection_generation(&source.path)
     }
 
-    fn capture(&self, source: &WorkspaceSource) -> Result<WorkspaceIdentity, DesktopError> {
+    fn capture(
+        &self,
+        scope: WorkspaceScope,
+        source: &WorkspaceSource,
+    ) -> Result<WorkspaceIdentity, DesktopError> {
         if !self.authorizer.is_authorized_path(&source.path) {
             return Err(DesktopError::new(
                 "PATH_NOT_AUTHORIZED",
                 "工作区来源尚未授权",
             ));
         }
-        let identity = capture_document(&source.path, source_byte_limit(source))?;
+        let identity = capture_document(&source.path, scope.source_byte_limit(&source.kind))?;
         if !self.authorizer.is_authorized_path(&source.path)
             || (!source.signature.is_empty()
                 && identity.sha256.as_deref() != Some(source.signature.as_str()))
@@ -575,6 +594,7 @@ impl WorkspaceHooks for ProductionWorkspaceHooks {
 
     fn relocate(
         &self,
+        scope: WorkspaceScope,
         source: &WorkspaceSource,
         identity: &WorkspaceIdentity,
         new_path: &str,
@@ -590,10 +610,10 @@ impl WorkspaceHooks for ProductionWorkspaceHooks {
         } else {
             REFERENCE_IMAGE_EXTENSIONS
         };
-        validate_input_file(new_path, exts, Some(source_byte_limit(source)))
+        let limit = scope.source_byte_limit(&source.kind);
+        validate_input_file(new_path, exts, Some(limit))
             .map_err(|error| DesktopError::new("PATH_NOT_AUTHORIZED", error.message))?;
-        let replacement =
-            relocate_document(new_path, &identity.to_saved(), source_byte_limit(source))?;
+        let replacement = relocate_document(new_path, &identity.to_saved(), limit)?;
         self.authorizer
             .grant_saved(new_path, &replacement, PathKind::File);
         let size = replacement.size.parse::<u64>().unwrap_or(source.size);
@@ -774,10 +794,10 @@ impl WorkspaceStore {
                     if let Some(existing) = known.get(&key) {
                         existing.clone()
                     } else {
-                        checked_identity(self.hooks.capture(source)?)?
+                        checked_identity(self.hooks.capture(scope, source)?)?
                     }
                 } else {
-                    checked_identity(self.hooks.capture(source)?)?
+                    checked_identity(self.hooks.capture(scope, source)?)?
                 };
                 identities.push(identity);
                 if let Some(gen) = generation {
@@ -858,6 +878,7 @@ impl WorkspaceStore {
                 return Err(DesktopError::new("INVALID_WORKSPACE", "工作区来源索引无效"));
             }
             let (updated_source, updated_identity) = self.hooks.relocate(
+                scope,
                 &stored.state.sources[index],
                 &stored.identities[index],
                 new_path,
@@ -890,6 +911,19 @@ mod tests {
     use serde_json::json;
     use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
+    #[test]
+    fn only_the_scan_workspace_accepts_large_pdfs() {
+        use WorkspaceScope::{Scan, Workbench};
+        assert_eq!(Scan.source_byte_limit("pdf"), MAX_SCAN_PDF_FILE_SIZE);
+        assert_eq!(Workbench.source_byte_limit("pdf"), MAX_INPUT_PDF_FILE_SIZE);
+        for scope in [Scan, Workbench] {
+            assert_eq!(
+                scope.source_byte_limit("image"),
+                MAX_REFERENCE_IMAGE_FILE_SIZE
+            );
+        }
+    }
+
     struct MockHooks {
         allow_capture: AtomicBool,
         fail_write: AtomicBool,
@@ -918,7 +952,11 @@ mod tests {
             }
         }
 
-        fn capture(&self, source: &WorkspaceSource) -> Result<WorkspaceIdentity, DesktopError> {
+        fn capture(
+            &self,
+            _scope: WorkspaceScope,
+            source: &WorkspaceSource,
+        ) -> Result<WorkspaceIdentity, DesktopError> {
             if !self.allow_capture.load(Ordering::Acquire) {
                 return Err(DesktopError::new(
                     "PATH_NOT_AUTHORIZED",
@@ -953,6 +991,7 @@ mod tests {
 
         fn relocate(
             &self,
+            _scope: WorkspaceScope,
             source: &WorkspaceSource,
             identity: &WorkspaceIdentity,
             new_path: &str,

@@ -159,7 +159,7 @@ async function recovery(exe, dir) {
   }
 }
 async function scanRecovery(exe, dir) {
-  const input = path.join(fixtures, '03-scan-markers.pdf');
+  const input = path.join(fixtures, '08-review-hints.pdf');
   const output = path.join(dir, '扫描恢复');
   fs.mkdirSync(output);
   let worker = new Worker(exe, dir);
@@ -177,7 +177,8 @@ async function scanRecovery(exe, dir) {
     const [pdf_path] = assembled.output_files;
     const task_id = 'scan-interruption';
     await worker.request('scan_split.scan_only', {
-      pdf_path, options: { detection_mode: 'stamp', dpi: 150 }, task_id, ...grants([pdf_path]),
+      pdf_path, options: { detection_mode: 'auto', dpi: 150, auto_detect_feature: false,
+        performance_mode: 'smart', qrcode_precheck: true, qrcode_max_attempts: 12 }, task_id, ...grants([pdf_path]),
     });
     await until(async () => (await status(worker, task_id))?.current >= 10, 'first scan checkpoint');
     await pause(worker, task_id);
@@ -192,15 +193,26 @@ async function scanRecovery(exe, dir) {
       ...spec.params, task_id: 'resume-scan', _resume_task_id: task_id,
       _input_identities: spec.input_identities, _output_identities: spec.output_identities,
     });
-    const markers = Array.from({ length: total / 2 }, (_, i) => i * 2);
+    const groups = Array.from({ length: total / 6 }, (_, i) => i * 6);
+    const markers = groups.flatMap(i => [i, i + 3, i + 4]);
     assert.deepEqual(resumed.marker_pages, markers);
+    assert.equal(resumed.performance_stats.performance_mode, 'smart');
+    assert.ok(resumed.performance_stats.pages_scanned < total);
     assert.deepEqual(resumed.marker_evidence.map((p) => p.page_index), markers);
-    assert.ok(resumed.marker_evidence.every((p) => p.hits[0].kind === 'stamp' && p.hits[0].bbox.length === 4));
+    assert.ok(resumed.marker_evidence.every(p => p.hits[0].bbox.length === 4 &&
+      p.hits[0].kind === (p.page_index % 6 === 3 ? 'qrcode' : 'stamp')));
+    assert.deepEqual(resumed.suspect_pages, groups.flatMap(i => [
+      { page_index: i, reason: 'stamp_frame' },
+      { page_index: i + 1, reason: 'stamp_borderline' },
+      { page_index: i + 2, reason: 'qr_undecoded' },
+      { page_index: i + 4, reason: 'stamp_borderline' },
+    ]));
+    assert.ok(!JSON.stringify(resumed).includes('FILEKIT-TEST-'));
     const summary = (await status(worker, 'resume-scan')).scan_summary;
     assert.equal(summary.marker_count, markers.length);
     assert.deepEqual(summary.marker_pages, markers.slice(0, 12));
     assert.equal(fs.readdirSync(output).length, 1, 'review scan should not publish any files');
-    console.log('PASS 72-page scan recovered after worker termination with 36 correct markers and boxes');
+    console.log('PASS after worker termination: 72 pages, 36 correct markers, boxes and 48 review hints');
   } finally {
     await worker.close();
   }

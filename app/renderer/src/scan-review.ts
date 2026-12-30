@@ -112,6 +112,24 @@ export function restoreBoundary(plan: ReviewPlan, page: number, total: number, o
 const short = { label: "过短", detail: "短于设定页数，请检查是否误拆" };
 const long = { label: "过长", detail: "长于设定页数，请检查是否漏检" };
 
+// Only suggest outliers on long, repetitive batches. Quartile fences tolerate
+// ordinary variation and a short cover page. These limits never create cuts.
+export function reviewLengthHints(groups: number[][], options: ScanSplitOptions) {
+  if (options.min_segment_pages || options.max_segment_pages || groups.length < 20) return null;
+  const lengths = groups.map(group => group.length).sort((a, b) => a - b);
+  if (lengths.reduce((sum, n) => sum + n, 0) < 100) return null;
+  const q = (fraction: number) => lengths[Math.floor((lengths.length - 1) * fraction)];
+  const low = q(0.25), high = q(0.75);
+  if (low < 1 || high > low * 3) return null;
+  const margin = Math.max(1, Math.ceil((high - low) * 1.5), Math.round(q(0.5) * 0.4));
+  const min = Math.max(1, low - margin), max = high + margin;
+  if (lengths[0] >= min && lengths[lengths.length - 1] <= max) return null;
+  return {
+    typical: low === high ? String(low) : `${low}–${high}`,
+    min_segment_pages: min, max_segment_pages: max,
+  };
+}
+
 export function segmentWarning(length: number, options: ScanSplitOptions) {
   if (options.min_segment_pages && length < options.min_segment_pages) return short;
   if (options.max_segment_pages && length > options.max_segment_pages) return long;

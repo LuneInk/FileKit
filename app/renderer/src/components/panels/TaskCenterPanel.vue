@@ -189,7 +189,7 @@ onBeforeUnmount(() => {
     <header class="task-heading">
       <div class="heading-left">
         <h1>任务中心</h1>
-        <span class="heading-note">中断后需手动续做；暂停与取消会等待当前原生步骤返回</span>
+        <span class="heading-note">中断后需手动续做。暂停或取消时，请等待当前处理步骤完成。</span>
       </div>
       <button class="btn btn-sm" @click="refresh">刷新列表</button>
     </header>
@@ -285,11 +285,12 @@ onBeforeUnmount(() => {
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  padding: 8px 14px;
+  min-height: 46px;
+  padding: 6px 14px;
   background: var(--color-surface);
   border: 1px solid var(--color-border);
   border-radius: var(--radius-lg);
-  box-shadow: var(--glass-shadow-soft);
+  box-shadow: var(--surface-top-rim), var(--glass-shadow-soft);
   flex-shrink: 0;
 }
 .heading-left {
@@ -330,19 +331,21 @@ h1 {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  height: 28px;
+  min-height: 30px;
   padding: 0 10px;
+  border: 1px solid transparent;
   border-radius: calc(var(--radius) - 2px);
   font-size: 12px;
   font-weight: 500;
   color: var(--color-text-secondary);
-  transition: background-color var(--transition-fast), color var(--transition-fast);
+  transition: background-color var(--transition-fast), border-color var(--transition-fast), color var(--transition-fast);
 }
 .filter-chip:hover {
   color: var(--color-gray-900);
 }
 .filter-chip.active {
   background: var(--color-surface);
+  border-color: var(--color-border);
   color: var(--color-gray-900);
   font-weight: 600;
   box-shadow: var(--shadow-sm);
@@ -371,7 +374,7 @@ h1 {
   border-radius: var(--radius-lg);
   padding: 13px 16px;
   margin-bottom: 8px;
-  box-shadow: var(--glass-shadow-soft);
+  box-shadow: var(--surface-top-rim), var(--glass-shadow-soft);
 }
 .task-card-top {
   display: flex;

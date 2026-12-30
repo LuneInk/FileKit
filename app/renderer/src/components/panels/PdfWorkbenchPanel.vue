@@ -668,6 +668,11 @@ function applyPreset(settings: Record<string, unknown>) {
             <button class="btn small" :disabled="busy || !selected.length" @click="moveSelected(-1)">前移</button>
             <button class="btn small" :disabled="busy || !selected.length" @click="moveSelected(1)">后移</button>
             <button class="btn small" :disabled="busy || !selected.length" title="删除所选页面 (Delete)" @click="removeSelected">删除</button>
+            <span class="toolbar-divider" aria-hidden="true" />
+            <button class="btn small" :disabled="busy || !pages.length" @click="detectBlank">查找空白页</button>
+            <button v-if="activeBlankIds.length" class="btn small btn-outline" :disabled="busy" @click="selectBulk(activeBlankIds)">
+              选中候选 {{ activeBlankIds.length }} 页
+            </button>
             <span class="toolbar-spacer" />
             <button class="btn small" :disabled="busy || !history.canUndo" title="撤销 (Ctrl+Z)" @click="undo">撤销</button>
             <button class="btn small" :disabled="busy || !history.canRedo" title="重做 (Ctrl+Y)" @click="redo">重做</button>
@@ -742,13 +747,6 @@ function applyPreset(settings: Record<string, unknown>) {
           </div>
 
           <section class="option-section">
-            <h3>页面辅助</h3>
-            <div class="inline-controls">
-              <button class="btn btn-sm" :disabled="busy || !pages.length" @click="detectBlank">查找空白页</button>
-              <button v-if="activeBlankIds.length" class="btn btn-sm" :disabled="busy" @click="selectBulk(activeBlankIds)">
-                选中候选 {{ activeBlankIds.length }} 页
-              </button>
-            </div>
             <details class="interleave-settings">
               <summary>正反面交错合并</summary>
               <p>依次导入正面和背面两个文件；交错后可继续调整。</p>
@@ -1016,6 +1014,12 @@ h1 {
   margin-right: 4px;
   font-variant-numeric: tabular-nums;
 }
+.toolbar-divider {
+  width: 1px;
+  height: 16px;
+  background: var(--color-border-strong);
+  margin: 0 2px;
+}
 .toolbar-spacer {
   flex: 1;
 }
@@ -1216,13 +1220,40 @@ h3 {
   flex-wrap: wrap;
 }
 .interleave-settings {
-  margin-top: 10px;
   font-size: 12px;
   color: var(--color-gray-700);
 }
 .interleave-settings summary {
+  list-style: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
   cursor: pointer;
-  font-weight: 500;
+  font-weight: 600;
+  color: var(--color-gray-800);
+  user-select: none;
+}
+.interleave-settings summary::-webkit-details-marker {
+  display: none;
+}
+.interleave-settings summary::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  flex-shrink: 0;
+  border-right: 1.6px solid var(--color-gray-500);
+  border-bottom: 1.6px solid var(--color-gray-500);
+  transform: translateX(-1px) rotate(-45deg);
+  transition: transform var(--transition-fast), border-color var(--transition-fast);
+}
+.interleave-settings[open] > summary::before {
+  transform: translateY(-1px) rotate(45deg);
+}
+.interleave-settings summary:hover {
+  color: var(--color-primary-dark);
+}
+.interleave-settings summary:hover::before {
+  border-color: var(--color-primary);
 }
 .interleave-settings .btn {
   margin-top: 8px;

@@ -1,4 +1,4 @@
-import type { ScanMarkerEvidence } from "./api-types";
+import type { ScanMarkerEvidence, ScanSuspectPage } from "./api-types";
 
 export type WorkspaceScope = 'workbench' | 'scan';
 export type WorkspaceSource = {
@@ -9,6 +9,7 @@ export type WorkspacePage = { uid: string; source: number; index: number; rotati
 export type WorkspaceReview = {
   source: number; total: number; markers: number[]; segments: number[][];
   markerEvidence?: ScanMarkerEvidence[];
+  suspectPages?: ScanSuspectPage[];
   options: Record<string, unknown>; expanded: boolean;
 };
 export type WorkspaceState = { version: 1; sources: WorkspaceSource[]; pages: WorkspacePage[]; settings: Record<string, unknown>; blankIds?: string[]; review?: WorkspaceReview };

@@ -101,6 +101,7 @@ async function remove() {
       <form v-else class="preset-actions" @submit.prevent="save">
         <input class="input" v-model="name" maxlength="50" placeholder="例如：发票归档" aria-label="方案名称" :disabled="disabled || busy" />
         <button class="btn btn-primary" :disabled="disabled || busy || !name.trim()">保存</button>
+        <button type="button" class="btn btn-secondary" :disabled="disabled || busy" @click="editing = false">取消</button>
       </form>
       <p v-if="message" role="status">{{ message }}</p>
     </div>
@@ -114,17 +115,47 @@ async function remove() {
   background: var(--color-surface-subtle);
 }
 summary {
+  list-style: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
   padding: 10px 12px;
   cursor: pointer;
   font-weight: 600;
   font-size: 12px;
   color: var(--color-gray-800);
+  user-select: none;
+}
+summary::-webkit-details-marker {
+  display: none;
+}
+summary::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  flex-shrink: 0;
+  border-right: 1.6px solid var(--color-gray-500);
+  border-bottom: 1.6px solid var(--color-gray-500);
+  transform: translateX(-1px) rotate(-45deg);
+  transition: transform var(--transition-fast), border-color var(--transition-fast);
+}
+.processing-presets[open] > summary::before {
+  transform: translateY(-1px) rotate(45deg);
+}
+summary:hover {
+  color: var(--color-primary-dark);
+}
+summary:hover::before {
+  border-color: var(--color-primary);
 }
 summary span {
-  float: right;
+  margin-left: auto;
   font-size: 11px;
   color: var(--color-text-secondary);
   font-weight: 400;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .preset-content {
   padding: 0 12px 12px;

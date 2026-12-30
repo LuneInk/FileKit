@@ -1,4 +1,4 @@
-import type { OcrStatus, ScanMarkerEvidence, ScanSplitOptions } from "../../../env";
+import type { OcrStatus, ScanMarkerEvidence, ScanSplitOptions, ScanSuspectPage } from "../../../env";
 import { normalizeScanSplitResult } from "../../../scan-results";
 
 export type Review = {
@@ -10,6 +10,7 @@ export type Review = {
   segments?: number[][];
   options: ScanSplitOptions;
   markerEvidence?: ScanMarkerEvidence[];
+  suspectPages?: ScanSuspectPage[];
   ocrSupport?: OcrStatus;
 };
 
@@ -45,6 +46,6 @@ export function reviewSnapshot(
   }
   return {
     pdfPath: sent.pdfPath, referenceSignature: sent.referenceSignature, signature, total: result.total_pages, markers: result.marker_pages,
-    options: sent.options, markerEvidence: result.marker_evidence, ocrSupport: result.ocr,
+    options: sent.options, markerEvidence: result.marker_evidence, suspectPages: result.suspect_pages, ocrSupport: result.ocr,
   };
 }

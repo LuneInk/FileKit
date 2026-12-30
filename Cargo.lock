@@ -1062,7 +1062,7 @@ dependencies = [
 
 [[package]]
 name = "file-toolbox-tauri"
-version = "3.0.0"
+version = "3.0.1"
 dependencies = [
  "chrono",
  "filekit-core",
@@ -1084,7 +1084,7 @@ dependencies = [
 
 [[package]]
 name = "filekit-core"
-version = "3.0.0"
+version = "3.0.1"
 dependencies = [
  "parking_lot 0.13.0",
  "serde",
@@ -1096,7 +1096,7 @@ dependencies = [
 
 [[package]]
 name = "filekit-engine"
-version = "3.0.0"
+version = "3.0.1"
 dependencies = [
  "filekit-core",
  "filekit-pdf",
@@ -1112,7 +1112,7 @@ dependencies = [
 
 [[package]]
 name = "filekit-ocr"
-version = "3.0.0"
+version = "3.0.1"
 dependencies = [
  "filekit-core",
  "image",
@@ -1124,7 +1124,7 @@ dependencies = [
 
 [[package]]
 name = "filekit-pdf"
-version = "3.0.0"
+version = "3.0.1"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -1145,7 +1145,7 @@ dependencies = [
 
 [[package]]
 name = "filekit-portable"
-version = "3.0.0"
+version = "3.0.1"
 dependencies = [
  "flate2",
  "hex",
@@ -1158,7 +1158,7 @@ dependencies = [
 
 [[package]]
 name = "filekit-rename"
-version = "3.0.0"
+version = "3.0.1"
 dependencies = [
  "chrono",
  "filekit-core",
@@ -1174,7 +1174,7 @@ dependencies = [
 
 [[package]]
 name = "filekit-security"
-version = "3.0.0"
+version = "3.0.1"
 dependencies = [
  "filekit-core",
  "hex",
@@ -1187,7 +1187,7 @@ dependencies = [
 
 [[package]]
 name = "filekit-storage"
-version = "3.0.0"
+version = "3.0.1"
 dependencies = [
  "chrono",
  "filekit-core",
@@ -1201,7 +1201,7 @@ dependencies = [
 
 [[package]]
 name = "filekit-updater"
-version = "3.0.0"
+version = "3.0.1"
 dependencies = [
  "base64 0.22.1",
  "filekit-core",
@@ -1219,7 +1219,7 @@ dependencies = [
 
 [[package]]
 name = "filekit-vision"
-version = "3.0.0"
+version = "3.0.1"
 dependencies = [
  "base64 0.22.1",
  "filekit-core",
