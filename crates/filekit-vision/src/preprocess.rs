@@ -236,7 +236,7 @@ pub fn adaptive_gaussian_threshold(gray: &GrayImage, block_size: u32, c: i32) ->
     }
     let k = if block_size < 3 {
         3usize
-    } else if block_size % 2 == 0 {
+    } else if block_size.is_multiple_of(2) {
         (block_size + 1) as usize
     } else {
         block_size as usize
@@ -658,9 +658,13 @@ mod tests {
     #[test]
     fn test_clahe_preserves_shape_and_boosts_contrast() {
         let mut gray = GrayImage::new(64, 64);
-        for y in 0..64 {
-            for x in 0..64 {
-                let v = if (x / 8 + y / 8) % 2 == 0 { 115 } else { 135 };
+        for y in 0..64u32 {
+            for x in 0..64u32 {
+                let v = if (x / 8 + y / 8).is_multiple_of(2) {
+                    115
+                } else {
+                    135
+                };
                 gray.put_pixel(x, y, Luma([v]));
             }
         }

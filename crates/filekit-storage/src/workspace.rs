@@ -410,7 +410,7 @@ pub fn validate_workspace(value: &serde_json::Value) -> Result<WorkspaceState, D
             270,
             0,
         )?;
-        if rotation % 90 != 0 {
+        if !rotation.is_multiple_of(90) {
             return Err(DesktopError::new("INVALID_WORKSPACE", "工作区页面旋转无效"));
         }
         if sources[source].page_count == 0 {

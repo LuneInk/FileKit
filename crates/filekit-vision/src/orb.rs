@@ -1128,7 +1128,7 @@ mod tests {
                             continue;
                         }
                         let dark = match variant {
-                            0 => (dx / 7 + dy / 7) % 2 == 0,
+                            0 => (dx / 7 + dy / 7).is_multiple_of(2),
                             1 => dx < 12 || dy < 12 || (dx > 24 && dy > 24),
                             2 => {
                                 ((dx as i32 - 21).abs() + (dy as i32 - 21).abs()) < 16

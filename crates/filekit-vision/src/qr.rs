@@ -364,7 +364,7 @@ fn merge_decoded(target: &mut Vec<DecodedQr>, incoming: Vec<DecodedQr>) {
 /// 7x7 finder patterns, timing tracks, and contrast across the remaining
 /// modules without decoding any payload. Allow localized damage or a logo.
 fn has_qr_structure(size: usize, dark: impl Fn(usize, usize) -> bool) -> bool {
-    if !(21..=177).contains(&size) || (size - 21) % 4 != 0 {
+    if !(21..=177).contains(&size) || !(size - 21).is_multiple_of(4) {
         return false;
     }
     for (x0, y0) in [(0, 0), (size - 7, 0), (0, size - 7)] {
@@ -381,7 +381,7 @@ fn has_qr_structure(size: usize, dark: impl Fn(usize, usize) -> bool) -> bool {
     }
     let mut timing = 0;
     for i in 8..size - 8 {
-        let expected = i % 2 == 0;
+        let expected = i.is_multiple_of(2);
         timing += usize::from(dark(i, 6) == expected);
         timing += usize::from(dark(6, i) == expected);
     }

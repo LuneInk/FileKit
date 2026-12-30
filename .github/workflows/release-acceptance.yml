@@ -29,6 +29,13 @@ jobs:
           node-version: '24'
           cache: npm
           cache-dependency-path: app/package-lock.json
+      - name: Use the release Rust toolchain
+        run: |
+          rustup toolchain install 1.101.0 --profile minimal --component clippy,rustfmt --no-self-update
+          if ($LASTEXITCODE) { throw 'Rust toolchain installation failed' }
+          rustup override set 1.101.0
+          if ($LASTEXITCODE) { throw 'Rust toolchain selection failed' }
+          rustc --version --verbose
       - name: Prepare the locked frontend and native resources
         working-directory: app
         run: |
@@ -45,8 +52,6 @@ jobs:
           npm test
       - name: Rust verification
         run: |
-          rustup component add clippy rustfmt
-          if ($LASTEXITCODE) { throw 'Missing Rust components' }
           cargo fmt --all -- --check
           if ($LASTEXITCODE) { throw 'Formatting failed' }
           cargo clippy --locked --workspace --all-targets -- -D warnings
